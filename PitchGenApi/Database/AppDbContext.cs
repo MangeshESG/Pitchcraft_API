@@ -95,6 +95,7 @@ namespace PitchGenApi.Database
         public DbSet<ContactFitBrief> contact_fit_briefs { get; set; }
         public DbSet<EnrichmentPreset> enrichment_presets { get; set; }
         public DbSet<ContactValidation> contact_validations { get; set; }
+        public DbSet<ContactOriginalValue> contact_original_values { get; set; }
         public DbSet<ContactValidationJob> contact_validation_jobs { get; set; }
         public DbSet<ContactValidationJobItem> contact_validation_job_items { get; set; }
         public DbSet<CompanyIntelligence> company_intelligence { get; set; }
@@ -294,6 +295,18 @@ namespace PitchGenApi.Database
 
                 // One row per contact — every write is an upsert on this key.
                 entity.HasIndex(e => new { e.ClientId, e.ContactId }).IsUnique();
+            });
+
+            // The pre-enrichment copy of a column. The unique key is the
+            // feature: it is what makes "copy it once and never again" true of
+            // the data rather than only of the code path that writes it.
+            modelBuilder.Entity<ContactOriginalValue>(entity =>
+            {
+                entity.ToTable("contact_original_values");
+                entity.HasKey(e => e.Id);
+
+                entity.HasIndex(e => new { e.ContactId, e.FieldKey }).IsUnique();
+                entity.HasIndex(e => new { e.ClientId, e.ContactId });
             });
 
             modelBuilder.Entity<ContactValidationJob>(entity =>

@@ -1001,7 +1001,8 @@ namespace PitchGenApi.Controllers
             var now = DateTime.UtcNow;
 
             var (applied, refused) = await ApplyPendingSuggestionsAsync(
-                request.ClientId, contact, checkType, pending, request.ResolvedBy, now);
+                request.ClientId, contact, checkType, pending, request.ResolvedBy, now,
+                PreservesOriginals(row));
 
             if (applied.Count == 0)
             {
@@ -1124,7 +1125,8 @@ namespace PitchGenApi.Controllers
                     continue;
 
                 var (applied, refused) = await ApplyPendingSuggestionsAsync(
-                    request.ClientId, contact, checkType, pending, request.ResolvedBy, now);
+                    request.ClientId, contact, checkType, pending, request.ResolvedBy, now,
+                    PreservesOriginals(row));
 
                 refusedCount += refused.Count;
 
@@ -1199,7 +1201,8 @@ namespace PitchGenApi.Controllers
             string checkType,
             List<ValidationSuggestionDto> pending,
             string? resolvedBy,
-            DateTime now)
+            DateTime now,
+            bool preserveOriginals)
         {
             var applied = new List<object>();
             var refused = new List<string>();
@@ -1211,7 +1214,7 @@ namespace PitchGenApi.Controllers
                 if (checkType == ValidationCheckTypes.DataEnhancement)
                 {
                     outcome = await ApplyEnhancementValueAsync(
-                        clientId, contact, suggestion, now);
+                        clientId, contact, suggestion, now, resolvedBy, preserveOriginals);
                 }
                 else if (ValidationSuggestionFields.IsWritableBy(checkType, suggestion.Field) &&
                          ValidationSuggestionFields.Apply(contact, suggestion.Field, suggestion.Suggested))
@@ -1220,6 +1223,12 @@ namespace PitchGenApi.Controllers
                     {
                         field = suggestion.Field,
                         columnKey = suggestion.Field,
+                        // The other four checks keep no originals: they correct
+                        // what the record claims rather than filling columns
+                        // the user chose. Sent as null so every accept response
+                        // has the same shape.
+                        originalColumnKey = (string?)null,
+                        originalValue = (string?)null,
                         value = suggestion.Suggested,
                         fullName = contact.full_name,
                         firstName = contact.first_name,
@@ -1322,7 +1331,8 @@ namespace PitchGenApi.Controllers
                 if (checkType == ValidationCheckTypes.DataEnhancement)
                 {
                     applied = await ApplyEnhancementValueAsync(
-                        request.ClientId, contact, suggestion, now);
+                        request.ClientId, contact, suggestion, now,
+                        request.ResolvedBy, PreservesOriginals(row));
 
                     if (applied == null)
                     {
@@ -1360,6 +1370,8 @@ namespace PitchGenApi.Controllers
                         // patching a row never has to know which checks that
                         // is true of.
                         columnKey = suggestion.Field,
+                        originalColumnKey = (string?)null,
+                        originalValue = (string?)null,
                         value = suggestion.Suggested,
                         // The name write also rebuilds the two split columns,
                         // and the grid shows those rather than full_name, so it
@@ -1430,11 +1442,86 @@ namespace PitchGenApi.Controllers
         /// attributes is also what stops a suggestion row naming
         /// <c>custom:17</c> from reaching another client's attribute 17.
         /// </remarks>
+        /// <summary>
+        /// Whether this contact's enhancement run was told to keep the values
+        /// it replaces. Null - a run from before the box existed - reads as
+        /// yes, because an unwanted copy costs a hidden column and a missing
+        /// one costs the value.
+        /// </summary>
+        private static bool PreservesOriginals(ContactValidation row) =>
+            row.DataEnhancementPreserveOriginals != false;
+
+        /// <summary>
+        /// A copy that was taken just now, and what the grid should call it.
+        /// Null from <see cref="CaptureOriginalAsync"/> when there was nothing
+        /// new to take.
+        /// </summary>
+        private sealed record CapturedOriginal(string ColumnKey, string? Value);
+
+        /// <summary>
+        /// Keeps the value a column is about to lose, unless this contact and
+        /// column have been through enrichment before.
+        /// </summary>
+        /// <remarks>
+        /// The second-run rule lives here and in the unique index on
+        /// (contact_id, field_key). This check is what keeps the common path
+        /// quiet; the index is what makes the rule true, including for two
+        /// accepts that race on the same cell.
+        ///
+        /// Returns null when a copy already exists, which is also the right
+        /// answer for the caller: the row on screen was loaded with that
+        /// earlier copy already in it, so there is nothing to patch. The value
+        /// returned is the one just captured, not the one already stored, so a
+        /// patched row can never disagree with the database.
+        /// </remarks>
+        private async Task<CapturedOriginal?> CaptureOriginalAsync(
+            int clientId,
+            int contactId,
+            string fieldKey,
+            string fieldLabel,
+            string? previousValue,
+            DateTime now,
+            string? capturedBy)
+        {
+            var label = string.IsNullOrWhiteSpace(fieldLabel) ? fieldKey : fieldLabel.Trim();
+
+            // Local first: a bulk accept adds rows it has not saved yet, and
+            // the database cannot see those. Without this, two suggestions for
+            // the same cell in one request would both insert and the save would
+            // fail on the index, losing the whole batch.
+            var alreadyPending = _context.contact_original_values.Local.Any(
+                existing => existing.ContactId == contactId &&
+                            string.Equals(existing.FieldKey, fieldKey, StringComparison.OrdinalIgnoreCase));
+
+            if (alreadyPending) return null;
+
+            var alreadyStored = await _context.contact_original_values
+                .AnyAsync(existing =>
+                    existing.ContactId == contactId && existing.FieldKey == fieldKey);
+
+            if (alreadyStored) return null;
+
+            _context.contact_original_values.Add(new ContactOriginalValue
+            {
+                ClientId = clientId,
+                ContactId = contactId,
+                FieldKey = fieldKey,
+                FieldLabel = label.Length > 200 ? label[..200] : label,
+                OriginalValue = previousValue,
+                CapturedAt = now,
+                CapturedBy = capturedBy
+            });
+
+            return new CapturedOriginal(ContactOriginalValues.LabelFor(label), previousValue);
+        }
+
         private async Task<object?> ApplyEnhancementValueAsync(
             int clientId,
             PitchGenApi.Models.Contact contact,
             ValidationSuggestionDto suggestion,
-            DateTime now)
+            DateTime now,
+            string? resolvedBy,
+            bool preserveOriginals)
         {
             var value = suggestion.Suggested?.Trim();
 
@@ -1444,12 +1531,28 @@ namespace PitchGenApi.Controllers
             {
                 var key = DataEnhancementFields.NormalizeSystem(suggestion.Field);
 
-                if (key == null || !DataEnhancementFields.ApplySystem(contact, key, value))
+                if (key == null) return null;
+
+                // Read before the write, and captured before it too: once
+                // ApplySystem has run, what the column used to hold exists
+                // nowhere - the suggestion's own "current" side is replaced
+                // wholesale by the next run over this contact.
+                var previous = DataEnhancementFields.ReadSystem(contact, key);
+
+                if (!DataEnhancementFields.ApplySystem(contact, key, value))
                     return null;
+
+                var captured = preserveOriginals
+                    ? await CaptureOriginalAsync(
+                        clientId, contact.id, key,
+                        DataEnhancementFields.SystemLabel(key), previous, now, resolvedBy)
+                    : null;
 
                 return new
                 {
                     field = key,
+                    originalColumnKey = captured?.ColumnKey,
+                    originalValue = captured?.Value,
                     // Not the same string as the key for the four company
                     // columns: they reach the browser camel-cased, and a patch
                     // written under the key would change nothing on screen.
@@ -1473,6 +1576,18 @@ namespace PitchGenApi.Controllers
                 .FirstOrDefaultAsync(row =>
                     row.contact_id == contact.id && row.field_id == customField.id);
 
+            // A contact with no row for this attribute had it empty, which is
+            // the commonest case for this check and a real original: captured
+            // as null so a later run cannot mistake the enriched value for one.
+            var previousCustom = existing?.value;
+
+            var capturedCustom = preserveOriginals
+                ? await CaptureOriginalAsync(
+                    clientId, contact.id,
+                    DataEnhancementFields.CustomKey(customField.id),
+                    customField.field_name, previousCustom, now, resolvedBy)
+                : null;
+
             if (existing == null)
             {
                 _context.contact_custom_field_values.Add(new ContactCustomFieldValue
@@ -1492,6 +1607,8 @@ namespace PitchGenApi.Controllers
             return new
             {
                 field = suggestion.Field,
+                originalColumnKey = capturedCustom?.ColumnKey,
+                originalValue = capturedCustom?.Value,
                 // A custom attribute has no column of its own on the row; the
                 // name below is where it actually lives.
                 columnKey = (string?)null,

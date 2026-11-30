@@ -440,6 +440,12 @@
                 BriefId = briefId,
                 TargetFieldsJson = targetFieldsJson,
                 Instructions = instructions,
+                // Only the enhancement check writes to columns the user picked,
+                // so it is the only one with anything to preserve. Recorded as
+                // true for the others so the column never reads as "this run
+                // chose to discard originals" about a run that had none.
+                PreserveOriginals =
+                    !ValidationCheckTypes.RequiresFields(checkType) || request.PreserveOriginals,
                 ModelName = modelName,
                 Provider = ProviderFor(checkType, modelName),
                 Status = ValidationJobStatuses.Queued,
@@ -2548,6 +2554,11 @@
                         // null.
                         row.DataEnhancementComments = result.DataEnhancementComments ?? "";
                         row.DataEnhancementCheckedAt = now;
+                        // Stamped with the suggestions it governs. A re-run
+                        // replaces both together, so the flag can never end up
+                        // describing a different run's corrections than the
+                        // ones sitting in the column beside it.
+                        row.DataEnhancementPreserveOriginals = job.PreserveOriginals;
                         break;
                 }
 

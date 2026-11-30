@@ -55,6 +55,23 @@ namespace PitchGenApi.Model
         [Column("instructions")]
         public string? Instructions { get; set; }
 
+        /// <summary>
+        /// Whether accepting one of this run's suggestions should first keep a
+        /// copy of the value it replaces, in contact_original_values.
+        ///
+        /// Carried on the job because the two halves of the decision happen in
+        /// different requests, days apart: the box is ticked when the run is
+        /// queued, and the copy can only be taken when someone clicks Accept.
+        /// The worker stamps it onto each contact's validation row as it
+        /// records the results, which is what the accept endpoint reads.
+        ///
+        /// Defaults to true, here and in the column default, so a run queued
+        /// before this shipped - and any caller that does not send the field -
+        /// keeps originals rather than silently discarding them.
+        /// </summary>
+        [Column("preserve_originals")]
+        public bool PreserveOriginals { get; set; } = true;
+
         [Column("model_name")]
         [MaxLength(200)]
         public string? ModelName { get; set; }

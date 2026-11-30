@@ -423,6 +423,48 @@ namespace PitchGenApi.Controllers
         // ===========================================================
 
         /// <summary>
+        /// The pre-enrichment copies for a page of contacts, keyed by contact
+        /// id and then by the heading the grid shows them under.
+        ///
+        /// One helper rather than the same twenty lines in three endpoints: the
+        /// heading is the grid's column name, so three copies that disagreed
+        /// about it would put the same backup under two different titles
+        /// depending on which grid was open.
+        ///
+        /// Takes the already-paginated ids, like the validation loader above —
+        /// a contact only has rows here once something has actually been
+        /// overwritten, so this is a small read on a small set.
+        /// </summary>
+        private async Task<Dictionary<int, Dictionary<string, string?>>> LoadOriginalValuesAsync(
+            int clientId,
+            List<int> contactIds)
+        {
+            if (contactIds.Count == 0)
+                return new Dictionary<int, Dictionary<string, string?>>();
+
+            var rows = await _context.contact_original_values
+                .AsNoTracking()
+                .Where(row => row.ClientId == clientId && contactIds.Contains(row.ContactId))
+                .ToListAsync();
+
+            if (rows.Count == 0)
+                return new Dictionary<int, Dictionary<string, string?>>();
+
+            // Only loaded when there is something to name: most clients have
+            // no custom attributes among their enriched columns, and the
+            // headings for contact columns are compiled in.
+            var customFields = rows.Any(row =>
+                    DataEnhancementFields.TryParseCustomKey(row.FieldKey, out _))
+                ? await _context.crm_custom_fields
+                    .AsNoTracking()
+                    .Where(field => field.client_id == clientId)
+                    .ToListAsync()
+                : new List<CrmCustomField>();
+
+            return ContactOriginalValues.ByContact(rows, customFields);
+        }
+
+        /// <summary>
         /// Validation rows for a page of contacts, keyed by contact id.
         ///
         /// Only for call sites holding a genuinely small, already-paginated
@@ -2358,6 +2400,8 @@ namespace PitchGenApi.Controllers
                             )
                     );
 
+                var originalValuesByContact = await LoadOriginalValuesAsync(clientId, contactIds);
+
                 // Described as a query, not as the id list above: a data file
                 // can hold tens of thousands of contacts.
                 var contacts = contactsRaw
@@ -2388,6 +2432,17 @@ namespace PitchGenApi.Controllers
                         customFields = customFieldsByContact.TryGetValue(c.id, out var fields)
                             ? fields
                             : new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase),
+                        // What each column held before enrichment replaced it,
+                        // keyed by the heading the grid will show it under. The
+                        // grid builds its columns from whatever keys a row
+                        // carries and flattens nested objects, so this needs no
+                        // schema on the browser side - and because the headings
+                        // are not in the default visible set, they arrive
+                        // hidden and tickable rather than widening the grid for
+                        // everyone.
+                        originalValues = originalValuesByContact.TryGetValue(c.id, out var originals)
+                            ? originals
+                            : ContactOriginalValues.Empty(),
                         validation = ValidationColumnsFor(c.validationRow)
                     })
                     .ToList();
@@ -4467,6 +4522,8 @@ namespace PitchGenApi.Controllers
                                 field => field.Last().value,
                                 StringComparer.OrdinalIgnoreCase));
 
+                var originalValuesByContact = await LoadOriginalValuesAsync(clientId, pageContactIds);
+
                 var contacts = contactsRaw.Select(c => new
                 {
                     c.id,
@@ -4494,6 +4551,9 @@ namespace PitchGenApi.Controllers
                     customFields = customFieldsByContact.TryGetValue(c.id, out var fields)
                         ? fields
                         : new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase),
+                    originalValues = originalValuesByContact.TryGetValue(c.id, out var originals)
+                        ? originals
+                        : ContactOriginalValues.Empty(),
                     validation = ValidationColumnsFor(c.validationRow)
                 }).ToList();
 
@@ -5578,6 +5638,12 @@ namespace PitchGenApi.Controllers
                     : new Dictionary<int, ContactValidation>();
                 Console.WriteLine($"[View Contacts Timing] Page validations included with bodies: {queryTimer.ElapsedMilliseconds} ms");
 
+                // Only the page, like the bodies and the scores above. These
+                // are not read by the saved filter, so they are loaded after
+                // paging rather than for the whole view.
+                var originalValuesByContact = await LoadOriginalValuesAsync(
+                    dto.ClientId, pagedIds.ToList());
+
                 var pagedContacts = pagedRaw.Select(p =>
                 {
                     dynamic d = p;
@@ -5620,6 +5686,9 @@ namespace PitchGenApi.Controllers
                         hasLinkedInInfo = d.hasLinkedInInfo,
                         hasWebSearchData = d.hasWebSearchData,
                         customFields = d.customFields,
+                        originalValues = originalValuesByContact.TryGetValue(id, out var originals)
+                            ? originals
+                            : ContactOriginalValues.Empty(),
                         validation = filtersOnValidation
                             ? ValidationColumnsFor(pagedValidations, id)
                             : ValidationColumnsFor(body?.validationRow)

@@ -83,6 +83,17 @@
         /// </summary>
         public string? Instructions { get; set; }
 
+        /// <summary>
+        /// Keep a copy of every value this run's suggestions replace, under an
+        /// "Original ..." column. Only meaningful for the enhancement check,
+        /// which is the one that overwrites columns the user chose.
+        ///
+        /// Defaults to true so an older client, or a caller that omits the
+        /// field, preserves originals: losing a value because a flag was not
+        /// sent is not a failure the user could have seen coming.
+        /// </summary>
+        public bool PreserveOriginals { get; set; } = true;
+
         public string? RequestedBy { get; set; }
     }
 
