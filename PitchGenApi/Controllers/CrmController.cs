@@ -3200,10 +3200,13 @@ namespace PitchGenApi.Controllers
             if (clientId <= 0) return BadRequest(new { message = "Valid clientId is required." });
             var (from, to) = DashboardActivityWindow(dateRange);
 
-            var contacts = await _context.UnsubscribedContacts.AsNoTracking()
+            var query = _context.UnsubscribedContacts.AsNoTracking()
                 .Where(item => item.ClientId == clientId &&
                     (!from.HasValue || item.CreatedAt >= from.Value) &&
-                    (!to.HasValue || item.CreatedAt < to.Value))
+                    (!to.HasValue || item.CreatedAt < to.Value));
+
+            var totalCount = await query.CountAsync();
+            var contacts = await query
                 .OrderByDescending(item => item.CreatedAt)
                 .Take(3)
                 .Select(item => new
@@ -3217,7 +3220,7 @@ namespace PitchGenApi.Controllers
                 })
                 .ToListAsync();
 
-            return Ok(contacts);
+            return Ok(new { totalCount, contacts });
         }
 
         [HttpGet("dashboard-recent-mail-events")]
@@ -3227,10 +3230,12 @@ namespace PitchGenApi.Controllers
             if (clientId <= 0) return BadRequest(new { message = "Valid clientId is required." });
             var (from, to) = DashboardActivityWindow(dateRange);
 
-            var bounceBack = await _context.EmailLogs.AsNoTracking()
+            var bounceQuery = _context.EmailLogs.AsNoTracking()
                 .Where(log => log.ClientId == clientId && log.IsBounced && log.process_name != "ThreadReply" &&
                     (!from.HasValue || (log.BounceDate ?? log.SentAt) >= from.Value) &&
-                    (!to.HasValue || (log.BounceDate ?? log.SentAt) < to.Value))
+                    (!to.HasValue || (log.BounceDate ?? log.SentAt) < to.Value));
+            var bounceBackCount = await bounceQuery.CountAsync();
+            var bounceBack = await bounceQuery
                 .OrderByDescending(log => log.BounceDate ?? log.SentAt)
                 .Take(3)
                 .Select(log => new
@@ -3242,10 +3247,12 @@ namespace PitchGenApi.Controllers
                 })
                 .ToListAsync();
 
-            var autoReplies = await _context.EmailReplies.AsNoTracking()
-                .Where(reply => reply.ClientId == clientId && reply.IsAutoReply && reply.IsDeleted != true &&
-                    (!from.HasValue || (reply.Date ?? reply.CreatedAt) >= from.Value) &&
-                    (!to.HasValue || (reply.Date ?? reply.CreatedAt) < to.Value))
+            var autoReplyQuery = _context.EmailReplies.AsNoTracking()
+                .Where(reply => reply.ClientId == clientId && reply.IsAutoReply &&
+                    (!from.HasValue || reply.Date >= from.Value) &&
+                    (!to.HasValue || reply.Date < to.Value));
+            var autoReplyCount = await autoReplyQuery.CountAsync();
+            var autoReplies = await autoReplyQuery
                 .OrderByDescending(reply => reply.Date ?? reply.CreatedAt)
                 .Take(3)
                 .Select(reply => new
@@ -3253,11 +3260,11 @@ namespace PitchGenApi.Controllers
                     email = reply.FromEmail,
                     name = reply.FromName,
                     detail = reply.Subject,
-                    date = reply.Date ?? reply.CreatedAt
+                    date = reply.Date ?? reply.CreatedAt ?? DateTime.MinValue
                 })
                 .ToListAsync();
 
-            return Ok(new { bounceBack, autoReplies });
+            return Ok(new { bounceBack, autoReplies, bounceBackCount, autoReplyCount });
         }
 
         [HttpGet("dashboard-contacts")]
