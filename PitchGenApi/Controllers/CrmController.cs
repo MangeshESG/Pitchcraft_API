@@ -21,6 +21,7 @@ using System.Text.Json.Serialization;
 using System.Linq.Expressions;
 using System.Security.Cryptography;
 using PitchGenApi.Interfaces;
+using PitchGenApi.Services;
 
 
 
@@ -31,6 +32,43 @@ namespace PitchGenApi.Controllers
     [Route("api/[controller]")]
     public class CrmController : ControllerBase
     {
+        public sealed class DeleteClientDataRequest
+        {
+            public int ClientId { get; set; }
+            public string? SpecialKey { get; set; }
+        }
+
+        [HttpPost("delete-client-data")]
+        public async Task<IActionResult> DeleteClientData(
+            [FromBody] DeleteClientDataRequest request,
+            [FromServices] IConfiguration configuration,
+            CancellationToken cancellationToken)
+        {
+            if (request == null || request.ClientId <= 0)
+                return BadRequest(new { message = "Valid clientId is required." });
+
+            var configuredKey = configuration["ClientPurge:Key"];
+            if (string.IsNullOrWhiteSpace(configuredKey) || configuredKey.Length < 32)
+                return StatusCode(503, new { message = "Client purge key is not configured." });
+
+            var expected = SHA256.HashData(Encoding.UTF8.GetBytes(configuredKey));
+            var provided = SHA256.HashData(Encoding.UTF8.GetBytes(request.SpecialKey ?? string.Empty));
+            if (!CryptographicOperations.FixedTimeEquals(expected, provided))
+                return Unauthorized(new { message = "Invalid special key." });
+
+            try
+            {
+                var deleted = await ClientPurgeService.DeleteAsync(_context, request.ClientId, cancellationToken);
+                return deleted == null
+                    ? NotFound(new { message = "Client not found." })
+                    : Ok(new { clientId = request.ClientId, deleted });
+            }
+            catch (ClientPurgeCollisionException)
+            {
+                return Conflict(new { message = "A separate legacy account has the same client ID; its rows cannot be safely distinguished." });
+            }
+        }
+
         // shortcut: These management routes trust clientId; add authentication before public exposure.
         [HttpGet("website-contact-integrations")]
         public async Task<IActionResult> GetWebsiteContactIntegrations([FromQuery] int clientId)
