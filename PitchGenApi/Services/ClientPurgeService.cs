@@ -51,6 +51,7 @@ internal static class ClientPurgeService
         ("UserDateTimeSettings", "ClientId"),
         ("linkedin_messages", "client_id"),
         ("website_api_keys", "client_id"),
+        ("user_qa_questions", "client_id"),
         ("contact_validation_jobs", "client_id"),
         ("BccEmail", "ClinteId"),
         ("Settingspg", "ClientId")
