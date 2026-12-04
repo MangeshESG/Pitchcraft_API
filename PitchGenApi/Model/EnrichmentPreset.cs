@@ -1,4 +1,4 @@
-using System.ComponentModel.DataAnnotations;
+﻿using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
 namespace PitchGenApi.Model
@@ -14,14 +14,24 @@ namespace PitchGenApi.Model
     /// three. One preset per client may be the default, so the panel can come
     /// up with the usual columns already ticked.
     ///
+    /// A system preset is the exception: <see cref="ClientId"/> is null and
+    /// every account sees it. They are the ready-made runs an admin maintains
+    /// centrally, so a fix to the wording of one reaches everybody at once
+    /// rather than being copied into every account. Only an admin may write
+    /// one, which the controller checks against ClientDetails.IsAdmin — the
+    /// panel hiding the button is not the guard.
+    ///
     /// Created by hand in SQL, like the rest of the Audience Assurance schema:
     ///
     ///   CREATE TABLE dbo.enrichment_presets (
     ///       id            INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    ///       client_id     INT               NOT NULL,
+    ///       client_id     INT               NULL,
     ///       name          NVARCHAR(200)     NOT NULL,
+    ///       description   NVARCHAR(500)     NULL,
+    ///       is_system     BIT               NOT NULL CONSTRAINT DF_enrichment_presets_system DEFAULT 0,
     ///       fields_json   NVARCHAR(MAX)     NOT NULL CONSTRAINT DF_enrichment_presets_fields DEFAULT N'[]',
     ///       instructions  NVARCHAR(MAX)     NULL,
+    ///       keep_original BIT               NOT NULL CONSTRAINT DF_enrichment_presets_keep DEFAULT 1,
     ///       is_default    BIT               NOT NULL CONSTRAINT DF_enrichment_presets_default DEFAULT 0,
     ///       created_at    DATETIME2(7)      NOT NULL CONSTRAINT DF_enrichment_presets_created DEFAULT SYSUTCDATETIME(),
     ///       updated_at    DATETIME2(7)      NULL,
@@ -33,6 +43,20 @@ namespace PitchGenApi.Model
     ///
     ///   CREATE UNIQUE INDEX UX_enrichment_presets_client_default
     ///       ON dbo.enrichment_presets (client_id) WHERE is_default = 1;
+    ///
+    /// On a database that already has the table, the system presets and the
+    /// columns the run panel's preset editor saves are added with:
+    ///
+    ///   ALTER TABLE dbo.enrichment_presets ALTER COLUMN client_id INT NULL;
+    ///
+    ///   ALTER TABLE dbo.enrichment_presets
+    ///       ADD description   NVARCHAR(500) NULL,
+    ///           is_system     BIT NOT NULL CONSTRAINT DF_enrichment_presets_system DEFAULT 0,
+    ///           keep_original BIT NOT NULL CONSTRAINT DF_enrichment_presets_keep   DEFAULT 1;
+    ///
+    /// Both unique indexes survive the change: SQL Server treats NULL as a
+    /// value in a unique index, so the global presets are unique among
+    /// themselves by name and at most one of them can be the default.
     /// </summary>
     [Table("enrichment_presets")]
     public class EnrichmentPreset
@@ -41,12 +65,32 @@ namespace PitchGenApi.Model
         [Column("id")]
         public int Id { get; set; }
 
+        /// <summary>
+        /// The account the preset belongs to, or null for a system preset,
+        /// which every account sees.
+        /// </summary>
         [Column("client_id")]
-        public int ClientId { get; set; }
+        public int? ClientId { get; set; }
 
         [Column("name")]
         [MaxLength(200)]
         public string Name { get; set; } = "";
+
+        /// <summary>
+        /// What this preset does, in a sentence, shown beside the columns in
+        /// the run panel. A user picking "Company information" should not have
+        /// to read four column names to work out what they are about to run.
+        /// </summary>
+        [Column("description")]
+        [MaxLength(500)]
+        public string? Description { get; set; }
+
+        /// <summary>
+        /// Maintained centrally and read-only to everyone but an admin. A
+        /// system preset has no <see cref="ClientId"/>.
+        /// </summary>
+        [Column("is_system")]
+        public bool IsSystem { get; set; }
 
         /// <summary>
         /// The column keys, as a JSON array — <c>["job_title","custom:17"]</c>.
@@ -63,6 +107,16 @@ namespace PitchGenApi.Model
         /// </summary>
         [Column("instructions")]
         public string? Instructions { get; set; }
+
+        /// <summary>
+        /// Keep a copy of every value a run from this preset replaces, under
+        /// an "Original ..." column. Saved with the preset because it belongs
+        /// to the job the preset describes: a preset that corrects job titles
+        /// wants the old title kept, and one that fills empty columns has
+        /// nothing to keep.
+        /// </summary>
+        [Column("keep_original")]
+        public bool KeepOriginal { get; set; } = true;
 
         /// <summary>
         /// Applied when the enhancement check is first chosen. A filtered

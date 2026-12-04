@@ -73,7 +73,8 @@
         public async Task<UnlockEmailResult> UnlockAsync(
             ProspeoUnlockRequestDto request,
             bool isAdmin,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Action<string>? onStageStart = null)
         {
             if (request == null || request.ClientID <= 0)
             {
@@ -117,6 +118,18 @@
                 // search reports its cost too - it was billed either way.
                 result.AiUsage = diagnostics.Ai?.Usage;
                 result.PreviousEmail = rejectedEmail;
+
+                // The stage names and outcomes only — no prompt, no raw reply.
+                // Unlike the trace above this goes to every caller, because a
+                // bulk run counts stages without being entitled to read them.
+                result.StageTrail = diagnostics.Stages
+                    .Select(stage => new UnlockStageOutcome
+                    {
+                        Name = stage.Name,
+                        Outcome = stage.Outcome
+                    })
+                    .ToList();
+
                 return result;
             }
 
@@ -128,6 +141,28 @@
                     Detail = detail,
                     ElapsedMs = (int)elapsedMs
                 });
+
+            // Which stages this caller asked for. An absent list means all
+            // four, so the extension — which has never sent one — runs exactly
+            // as it always has.
+            var stages = EmailEnrichmentStages.Normalize(request.Stages);
+
+            bool Runs(string stage) => stages.Contains(stage);
+
+            // Announced as each stage begins, for a caller counting where its
+            // contacts are. Wrapped because a progress callback must never be
+            // the reason a paid lookup fails.
+            void Beginning(string stage)
+            {
+                try
+                {
+                    onStageStart?.Invoke(stage);
+                }
+                catch
+                {
+                    // Reporting is not worth a run.
+                }
+            }
 
             if (!await _contactRepository.HasAvailableCreditAsync(request.ClientID))
             {
@@ -153,18 +188,33 @@
                     "No LinkedIn URL, so Prospeo could not be asked.", 0);
 
                 return Finish(
-                    await CompleteAiFallbackUnlockAsync(request, diagnostics, null),
+                    await CompleteAiFallbackUnlockAsync(request, diagnostics, null, stages, onStageStart),
                     "ai",
                     "No LinkedIn URL, so the search started at the AI stage.");
             }
 
             // ------------------------------------------------------- mode 1: cache
+            if (Runs(EmailEnrichmentStages.RecentlyFound))
+                Beginning(EmailEnrichmentStages.RecentlyFound);
+
             var cacheTimer = System.Diagnostics.Stopwatch.StartNew();
-            var cachedEmail = await _extensionRepository.GetProspeoUnlockedEmailAsync(
-                request.LinkedInUrl);
+
+            // Not even read when the stage is off: a preset that says "don't
+            // reuse a recently found address" must not serve one, and reading
+            // it only to discard it invites exactly that mistake later.
+            var cachedEmail = Runs(EmailEnrichmentStages.RecentlyFound)
+                ? await _extensionRepository.GetProspeoUnlockedEmailAsync(request.LinkedInUrl)
+                : null;
+
             cacheTimer.Stop();
 
-            if (request.ForceRefresh)
+            if (!Runs(EmailEnrichmentStages.RecentlyFound))
+            {
+                Stage("cache", "skipped",
+                    "The preset does not include the recently found email stage.",
+                    cacheTimer.ElapsedMilliseconds);
+            }
+            else if (request.ForceRefresh)
             {
                 // The caller ticked "look it up again from other sources", so the
                 // cached address is read but never served - Prospeo and then the
@@ -223,6 +273,21 @@
             // Audience Assurance email check. Everything around it — the cache,
             // the credit and this trace — is specific to the unlock and stays
             // here.
+            if (!Runs(EmailEnrichmentStages.PrimarySources))
+            {
+                Stage("prospeo", "skipped",
+                    "The preset does not include the primary sources stage.", 0);
+
+                // Straight on to the AI search, which carries Hunter behind it
+                // and already honours the stage list itself.
+                return Finish(
+                    await CompleteAiFallbackUnlockAsync(request, diagnostics, rejectedEmail, stages, onStageStart),
+                    "ai",
+                    "The preset skips primary sources, so the search started at the online stage.");
+            }
+
+            Beginning(EmailEnrichmentStages.PrimarySources);
+
             var lookup = await _prospeoService.FindEmailAsync(
                 request.LinkedInUrl,
                 cancellationToken);
@@ -262,7 +327,7 @@
                     lookup.ElapsedMs);
 
                 return Finish(
-                    await CompleteAiFallbackUnlockAsync(request, diagnostics, rejectedEmail),
+                    await CompleteAiFallbackUnlockAsync(request, diagnostics, rejectedEmail, stages, onStageStart),
                     "ai",
                     modeReason);
             }
@@ -378,8 +443,27 @@
         private async Task<UnlockEmailResult> CompleteAiFallbackUnlockAsync(
             ProspeoUnlockRequestDto request,
             UnlockDiagnostics diagnostics,
-            string? rejectedEmail = null)
+            string? rejectedEmail = null,
+            List<string>? stages = null,
+            Action<string>? onStageStart = null)
         {
+            // Null means every stage, which is what the extension's callers
+            // have always passed by not passing anything.
+            var enabled = EmailEnrichmentStages.Normalize(stages);
+            bool Runs(string stage) => enabled.Contains(stage);
+
+            void Beginning(string stage)
+            {
+                try
+                {
+                    onStageStart?.Invoke(stage);
+                }
+                catch
+                {
+                    // Reporting is not worth a run.
+                }
+            }
+
             var aiRequest = new FindEmailAiRequestDto
             {
                 ClientId = request.ClientID,
@@ -396,7 +480,28 @@
             // Zero prevents the model service from deducting. Completion below
             // atomically deducts once and writes UnlockedContacts only after a
             // usable email has actually been returned.
-            var aiSearch = await FindEmailWithAiCoreAsync(aiRequest, 0);
+            //
+            // A preset that leaves the online stage out gets an empty outcome
+            // rather than a skipped call site: everything below reads this —
+            // the company details, the candidate list, what Hunter is told
+            // about the domain — and giving it nothing to read is what lets
+            // Hunter still run behind a stage that did not.
+            if (Runs(EmailEnrichmentStages.OnlineSources))
+                Beginning(EmailEnrichmentStages.OnlineSources);
+
+            var aiSearch = Runs(EmailEnrichmentStages.OnlineSources)
+                ? await FindEmailWithAiCoreAsync(aiRequest, 0)
+                : new AiEmailSearchOutcome(
+                    new PitchResult
+                    {
+                        IsSuccess = false,
+                        Content = "The preset does not include the online sources stage."
+                    },
+                    await _aiModelSettings.GetModelAsync(AiModelPurposes.FindEmail),
+                    "",
+                    new JArray(),
+                    null);
+
             aiTimer.Stop();
 
             // Contact data rather than a trace, so it rides on every result this
@@ -519,7 +624,12 @@
             var hunterScore = 0;
             UnlockHunterDiagnostics? hunterDiagnostics = null;
 
-            if (aiEmail != null && aiConfidence >= threshold)
+            if (!Runs(EmailEnrichmentStages.HigherSources))
+            {
+                Stage("hunter", "skipped",
+                    "The preset does not include the higher sources stage.", 0);
+            }
+            else if (aiEmail != null && aiConfidence >= threshold)
             {
                 Stage("hunter", "skipped",
                     "The model was " + aiConfidence + "% confident, at or above the " +
@@ -528,6 +638,8 @@
             }
             else
             {
+                Beginning(EmailEnrichmentStages.HigherSources);
+
                 var triggerReason = aiEmail == null
                     ? "The AI stage produced no usable address."
                     : "The model was only " + aiConfidence + "% confident, below the " +

@@ -47,6 +47,62 @@ namespace PitchGenApi.Model
         public string? TargetFieldsJson { get; set; }
 
         /// <summary>
+        /// Which email search stages this run uses, as a JSON array of keys
+        /// from <see cref="EmailEnrichmentStages"/>. Null for every other
+        /// check, and null on an email run queued before presets existed —
+        /// which reads as all four, the behaviour those runs had.
+        ///
+        /// Copied onto the job rather than referenced by preset id: editing a
+        /// preset must not change what a run that is already going is doing,
+        /// and the run log has to be able to say what a past run actually ran.
+        ///
+        /// Added by hand in SSMS:
+        ///   ALTER TABLE dbo.contact_validation_jobs
+        ///       ADD stages_json         NVARCHAR(400) NULL,
+        ///           stage_progress_json NVARCHAR(MAX) NULL;
+        /// </summary>
+        [Column("stages_json")]
+        [MaxLength(400)]
+        public string? StagesJson { get; set; }
+
+        /// <summary>
+        /// What each stage of an email run has done so far — how many contacts
+        /// reached it, how many it found an address for, how many it passed on
+        /// — as the JSON of <see cref="EmailStageProgress"/>.
+        ///
+        /// Written as the run goes, on the saves it was already making, so the
+        /// panel can show the pipeline filling up rather than only a total.
+        /// </summary>
+        [Column("stage_progress_json")]
+        public string? StageProgressJson { get; set; }
+
+        /// <summary>
+        /// The stages this run should use: what was saved, or all four when
+        /// nothing was.
+        /// </summary>
+        [NotMapped]
+        public List<string> Stages
+        {
+            get
+            {
+                if (string.IsNullOrWhiteSpace(StagesJson))
+                    return EmailEnrichmentStages.InOrder.ToList();
+
+                try
+                {
+                    return EmailEnrichmentStages.Normalize(
+                        System.Text.Json.JsonSerializer.Deserialize<List<string>>(StagesJson));
+                }
+                catch (System.Text.Json.JsonException)
+                {
+                    return EmailEnrichmentStages.InOrder.ToList();
+                }
+            }
+            set => StagesJson = System.Text.Json.JsonSerializer.Serialize(
+                EmailEnrichmentStages.Normalize(value));
+        }
+
+        /// <summary>
         /// What the user typed into the run panel, verbatim. The standing half
         /// of the instruction is the admin-editable prompt; this is the half
         /// that is specific to the run, and the two are kept apart so a user's

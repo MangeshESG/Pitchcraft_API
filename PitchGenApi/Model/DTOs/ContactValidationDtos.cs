@@ -6,6 +6,13 @@
     {
         public int Id { get; set; }
         public string Name { get; set; } = "";
+
+        /// <summary>What the brief is for, shown to the user beside it.</summary>
+        public string? Description { get; set; }
+
+        /// <summary>Shared with every account; only an admin may change it.</summary>
+        public bool IsSystem { get; set; }
+
         public string BriefText { get; set; } = "";
         public bool IsDefault { get; set; }
         public DateTime CreatedAt { get; set; }
@@ -19,6 +26,14 @@
         public int Id { get; set; }
         public int ClientId { get; set; }
         public string Name { get; set; } = "";
+        public string? Description { get; set; }
+
+        /// <summary>
+        /// A request, not the decision: the controller refuses it for anyone
+        /// but an admin.
+        /// </summary>
+        public bool IsSystem { get; set; }
+
         public string BriefText { get; set; } = "";
         public bool IsDefault { get; set; }
         public string? UpdatedBy { get; set; }
@@ -35,8 +50,19 @@
     {
         public int Id { get; set; }
         public string Name { get; set; } = "";
+
+        /// <summary>What the preset does, shown to the user beside it.</summary>
+        public string? Description { get; set; }
+
+        /// <summary>Maintained by an admin and shared by every account.</summary>
+        public bool IsSystem { get; set; }
+
         public List<string> Fields { get; set; } = new();
         public string? Instructions { get; set; }
+
+        /// <summary>Whether runs from this preset keep the values they replace.</summary>
+        public bool KeepOriginal { get; set; } = true;
+
         public bool IsDefault { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime? UpdatedAt { get; set; }
@@ -47,10 +73,26 @@
     {
         /// <summary>Omitted or 0 creates a new preset.</summary>
         public int Id { get; set; }
+
+        /// <summary>
+        /// The account saving the preset. A system preset is stored without
+        /// one, but this is still required: it is the account the server
+        /// checks for admin rights.
+        /// </summary>
         public int ClientId { get; set; }
+
         public string Name { get; set; } = "";
+        public string? Description { get; set; }
+
+        /// <summary>
+        /// Save it as a system preset, for every account. Refused unless the
+        /// client making the call is an admin.
+        /// </summary>
+        public bool IsSystem { get; set; }
+
         public List<string> Fields { get; set; } = new();
         public string? Instructions { get; set; }
+        public bool KeepOriginal { get; set; } = true;
         public bool IsDefault { get; set; }
         public string? UpdatedBy { get; set; }
     }
@@ -76,6 +118,13 @@
         /// ignored by the other four.
         /// </summary>
         public List<string> Fields { get; set; } = new();
+
+        /// <summary>
+        /// Which email search stages to run, from the preset the Enrich panel
+        /// was started with. Only read by the email check; empty means all
+        /// four, which is what every email run did before presets existed.
+        /// </summary>
+        public List<string> Stages { get; set; } = new();
 
         /// <summary>
         /// What the user wants done, in their own words. Optional - the saved
@@ -150,6 +199,50 @@
         public int CreditsCharged { get; set; }
         public int ElapsedMs { get; set; }
 
+        /// <summary>
+        /// How this run's scores are spread, for the panel's progress tiles:
+        /// at or above the passing mark, below it, and finished but carrying no
+        /// score at all. Filled only by the single-job endpoint the panel polls
+        /// — the run log lists fifty at a time and does not pay for the count.
+        /// </summary>
+        public int HighScoreCount { get; set; }
+        public int LowScoreCount { get; set; }
+        public int InconclusiveCount { get; set; }
+
+        /// <summary>
+        /// The same run counted the way an enrichment run is read: how many
+        /// contacts came back with something to change, and how many had what
+        /// was already on the record confirmed. A validate run scores; an
+        /// enrich run proposes, so "70 and above" is not the question being
+        /// asked of it.
+        /// </summary>
+        public int ProposedUpdateCount { get; set; }
+        public int ConfirmedCount { get; set; }
+
+        /// <summary>
+        /// An email run only: which stages it is running, and what each has
+        /// done so far. Empty for every other check, and for an email run
+        /// queued before stages were recorded.
+        /// </summary>
+        public List<string> Stages { get; set; } = new();
+        public List<EmailStageProgressDto> StageProgress { get; set; } = new();
+
+        /// <summary>
+        /// The four outcomes an email run is read by: an address for someone
+        /// who had none, a different address for someone who had one, the
+        /// address on file found again, and nobody found at all.
+        /// </summary>
+        public int NewEmailCount { get; set; }
+        public int UpdatedEmailCount { get; set; }
+        public int ConfirmedEmailCount { get; set; }
+        public int NotFoundCount { get; set; }
+
+        /// <summary>
+        /// Contacts dispatched to the search and not yet back. Zero on a run
+        /// that has ended, whether it finished or was stopped.
+        /// </summary>
+        public int InProgressCount { get; set; }
+
         public string? ErrorMessage { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime? StartedAt { get; set; }
@@ -158,7 +251,24 @@
         public bool IsFinished =>
             Status == ValidationJobStatuses.Completed ||
             Status == ValidationJobStatuses.Partial ||
-            Status == ValidationJobStatuses.Failed;
+            Status == ValidationJobStatuses.Failed ||
+            // Stopped on purpose. "Cancelling" is deliberately absent: the run
+            // is still going until it notices, and the panel must keep polling
+            // or it would stop watching a run that is still writing scores.
+            Status == ValidationJobStatuses.Cancelled;
+    }
+
+    /// <summary>One stage of an email run, as the panel's pipeline reads it.</summary>
+    public sealed class EmailStageProgressDto
+    {
+        public string Stage { get; set; } = "";
+        public int Number { get; set; }
+        public int Checked { get; set; }
+        public int Found { get; set; }
+        public int PassedOn { get; set; }
+
+        /// <summary>Contacts sitting in this stage right now.</summary>
+        public int InProgress { get; set; }
     }
 
     // ------------------------------------------------------------ results

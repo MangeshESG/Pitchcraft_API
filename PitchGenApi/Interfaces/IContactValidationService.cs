@@ -28,6 +28,15 @@ namespace PitchGenApi.Interfaces
         Task ProcessJobAsync(int jobId, CancellationToken cancellationToken = default);
 
         /// <summary>
+        /// Asks a running or queued job to stop. Whatever it scored is kept and
+        /// the credits it did not earn are refunded.
+        /// </summary>
+        Task<(bool Stopped, string Message)> RequestStopAsync(
+            int jobId,
+            int clientId,
+            CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// Recovers runs abandoned by a process that died mid-flight: a job left
         /// "running" with a stopped heartbeat goes back to the queue, or is
         /// failed and refunded once it has burned through its attempts.

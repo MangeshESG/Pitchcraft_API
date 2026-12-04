@@ -273,6 +273,11 @@ builder.Services.AddHttpClient<IContactValidationService, ContactValidationServi
     client.Timeout = TimeSpan.FromMinutes(10);
 });
 
+// The runs in flight in this process, so Stop can reach one. A singleton
+// because it is the process's own map of what is running — a scoped copy would
+// be empty for every request but the one that started the run.
+builder.Services.AddSingleton<ValidationRunRegistry>();
+
 builder.Services.Configure<DeepSeekSettings>(
     builder.Configuration.GetSection("DeepSeekSettings"));
 

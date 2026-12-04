@@ -22,6 +22,19 @@ namespace PitchGenApi.Model.DTOs
         /// </summary>
         [JsonPropertyName("forceRefresh")]
         public bool ForceRefresh { get; set; }
+
+        /// <summary>
+        /// Which of the four stages to run, from the preset the Enrich panel
+        /// was started with. Null or empty means all four, in order — which is
+        /// what every caller did before presets existed, and is deliberately
+        /// what the extension still gets by never sending this.
+        ///
+        /// Keys come from <see cref="Model.EmailEnrichmentStages"/>. Unknown
+        /// ones are dropped rather than refused: a preset saved against a stage
+        /// that has since been removed should run the rest, not fail.
+        /// </summary>
+        [JsonPropertyName("stages")]
+        public List<string>? Stages { get; set; }
     }
 
     /// <summary>

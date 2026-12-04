@@ -1,5 +1,15 @@
 ﻿namespace PitchGenApi.Model.DTOs
 {
+    /// <summary>
+    /// One stage of an email search and how it ended: "hit", "miss", "error"
+    /// or "skipped". The small, safe half of a stage diagnostic.
+    /// </summary>
+    public sealed class UnlockStageOutcome
+    {
+        public string Name { get; set; } = "";
+        public string Outcome { get; set; } = "";
+    }
+
     public class UnlockEmailResult
     {
         public string? ContactID { get; init; }
@@ -21,6 +31,18 @@
         /// once Prospeo or the AI fallback has actually been asked.
         /// </summary>
         public bool CanRetryFromOtherSources { get; set; }
+
+        /// <summary>
+        /// Which stages ran and what each one did — "cache: miss", "prospeo:
+        /// hit" — and nothing else.
+        ///
+        /// Separate from <see cref="Diagnostics"/>, and always filled in,
+        /// because a bulk run needs to count what each stage achieved while
+        /// having no business holding the raw prompt and model reply that the
+        /// trace carries. Two names for the same events, one of which is safe
+        /// to keep.
+        /// </summary>
+        public List<UnlockStageOutcome> StageTrail { get; set; } = new();
 
         /// <summary>
         /// The address the cache held before this unlock. Set only on a forced
