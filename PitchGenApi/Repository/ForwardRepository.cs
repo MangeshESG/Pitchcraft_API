@@ -1,5 +1,6 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using MimeKit;
+using HtmlAgilityPack;
 using PitchGenApi.Database;
 using PitchGenApi.Interfaces;
 using PitchGenApi.Model.DTOs;
@@ -34,6 +35,16 @@ namespace PitchGenApi.Repository
             var joined = string.Join(", ", ParseRecipients(recipients));
 
             return string.IsNullOrWhiteSpace(joined) ? null : joined;
+        }
+
+        private static string GetForwardableBody(string? html)
+        {
+            if (string.IsNullOrWhiteSpace(html)) return string.Empty;
+
+            var document = new HtmlDocument { OptionFixNestedTags = true };
+            document.LoadHtml(html);
+            return document.DocumentNode.SelectSingleNode("//body")?.InnerHtml
+                ?? document.DocumentNode.InnerHtml;
         }
 
         public async Task<EmailSendResult> ForwardEmailUsingSmtp(Guid trackingid, int clientId,string forwardToEmail, string forwardMessage, int outboxId, string? CcEmail = "", string? BccEmail = "")
@@ -107,11 +118,8 @@ namespace PitchGenApi.Repository
                 // =========================
                 // ORIGINAL BODY
                 // =========================
-                var originalBody =
-                    firstInbox?.Body ??
-                    firstReply?.Body ??
-                    firstLog?.Body ??
-                    "";
+                var originalBody = GetForwardableBody(
+                    firstInbox?.Body ?? firstReply?.Body ?? firstLog?.Body);
 
                 var originalFrom =
                     firstInbox?.FromEmail ??
@@ -312,11 +320,8 @@ namespace PitchGenApi.Repository
                     ? originalSubject
                     : $"Fwd: {originalSubject}";
 
-                var originalBody =
-                    firstInbox?.Body ??
-                    firstReply?.Body ??
-                    firstLog?.Body ??
-                    "";
+                var originalBody = GetForwardableBody(
+                    firstInbox?.Body ?? firstReply?.Body ?? firstLog?.Body);
 
                 var originalFrom =
                     firstInbox?.FromEmail ??
@@ -498,11 +503,8 @@ namespace PitchGenApi.Repository
                 // =========================
                 // BODY
                 // =========================
-                var originalBody =
-                    firstInbox?.Body ??
-                    firstReply?.Body ??
-                    firstLog?.Body ??
-                    "";
+                var originalBody = GetForwardableBody(
+                    firstInbox?.Body ?? firstReply?.Body ?? firstLog?.Body);
 
                 var originalFrom =
                     firstInbox?.FromEmail ??

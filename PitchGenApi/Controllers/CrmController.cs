@@ -3361,7 +3361,9 @@ namespace PitchGenApi.Controllers
                 }
 
                 var rows = await contactsQuery
-                    .OrderBy(c => c.id)
+                    .OrderBy(c => c.full_name != null && EF.Functions.Like(c.full_name.Trim(), "[A-Za-z]%") ? 0 : 1)
+                    .ThenBy(c => c.full_name != null ? c.full_name.Trim() : "")
+                    .ThenBy(c => c.id)
                     .Skip((pageNumber - 1) * pageSize)
                     .Take(pageSize + 1)
                     .Select(c => new
