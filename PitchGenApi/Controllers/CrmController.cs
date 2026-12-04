@@ -32,6 +32,71 @@ namespace PitchGenApi.Controllers
     [Route("api/[controller]")]
     public class CrmController : ControllerBase
     {
+        public sealed class SaveQaQuestionRequest
+        {
+            public int ClientId { get; set; }
+            public string? Question { get; set; }
+        }
+
+        public sealed class DeleteQaQuestionRequest
+        {
+            public int ClientId { get; set; }
+            public int QuestionId { get; set; }
+        }
+
+        [HttpGet("qa-questions")]
+        public async Task<IActionResult> GetQaQuestions([FromQuery] int clientId)
+        {
+            if (clientId <= 0)
+                return BadRequest(new { message = "Valid clientId is required." });
+
+            var questions = await _context.UserQaQuestions.AsNoTracking()
+                .Where(item => item.ClientId == clientId)
+                .OrderBy(item => item.Id)
+                .Select(item => new { item.Id, item.Question })
+                .ToListAsync();
+
+            return Ok(questions);
+        }
+
+        [HttpPost("qa-questions")]
+        public async Task<IActionResult> SaveQaQuestion([FromBody] SaveQaQuestionRequest request)
+        {
+            var question = request?.Question?.Trim();
+            if (request == null || request.ClientId <= 0 || string.IsNullOrWhiteSpace(question) || question.Length > 500)
+                return BadRequest(new { message = "Valid clientId and a question up to 500 characters are required." });
+
+            if (!await _context.ClientDetails.AnyAsync(client => client.Id == request.ClientId))
+                return NotFound(new { message = "Client not found." });
+
+            var item = new UserQaQuestion
+            {
+                ClientId = request.ClientId,
+                Question = question,
+                CreatedAt = DateTime.UtcNow
+            };
+            _context.UserQaQuestions.Add(item);
+            await _context.SaveChangesAsync();
+
+            return Ok(new { item.Id, item.Question });
+        }
+
+        [HttpPost("qa-questions/delete")]
+        public async Task<IActionResult> DeleteQaQuestion([FromBody] DeleteQaQuestionRequest request)
+        {
+            if (request == null || request.ClientId <= 0 || request.QuestionId <= 0)
+                return BadRequest(new { message = "Valid clientId and questionId are required." });
+
+            var item = await _context.UserQaQuestions.FirstOrDefaultAsync(question =>
+                question.Id == request.QuestionId && question.ClientId == request.ClientId);
+            if (item == null)
+                return NotFound(new { message = "Question not found." });
+
+            _context.UserQaQuestions.Remove(item);
+            await _context.SaveChangesAsync();
+            return Ok(new { item.Id });
+        }
+
         public sealed class DeleteClientDataRequest
         {
             public int ClientId { get; set; }
@@ -3351,7 +3416,9 @@ namespace PitchGenApi.Controllers
                 }
 
                 var rows = await contactsQuery
-                    .OrderBy(c => c.id)
+                    .OrderBy(c => c.full_name != null && EF.Functions.Like(c.full_name.Trim(), "[A-Za-z]%") ? 0 : 1)
+                    .ThenBy(c => c.full_name != null ? c.full_name.Trim() : "")
+                    .ThenBy(c => c.id)
                     .Skip((pageNumber - 1) * pageSize)
                     .Take(pageSize + 1)
                     .Select(c => new
