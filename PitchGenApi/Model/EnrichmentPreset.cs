@@ -47,16 +47,34 @@ namespace PitchGenApi.Model
     /// On a database that already has the table, the system presets and the
     /// columns the run panel's preset editor saves are added with:
     ///
-    ///   ALTER TABLE dbo.enrichment_presets ALTER COLUMN client_id INT NULL;
-    ///
     ///   ALTER TABLE dbo.enrichment_presets
     ///       ADD description   NVARCHAR(500) NULL,
     ///           is_system     BIT NOT NULL CONSTRAINT DF_enrichment_presets_system DEFAULT 0,
     ///           keep_original BIT NOT NULL CONSTRAINT DF_enrichment_presets_keep   DEFAULT 1;
     ///
-    /// Both unique indexes survive the change: SQL Server treats NULL as a
-    /// value in a unique index, so the global presets are unique among
+    ///   DROP INDEX UX_enrichment_presets_client_name    ON dbo.enrichment_presets;
+    ///   DROP INDEX UX_enrichment_presets_client_default ON dbo.enrichment_presets;
+    ///
+    ///   ALTER TABLE dbo.enrichment_presets ALTER COLUMN client_id INT NULL;
+    ///
+    ///   CREATE UNIQUE INDEX UX_enrichment_presets_client_name
+    ///       ON dbo.enrichment_presets (client_id, name);
+    ///   CREATE UNIQUE INDEX UX_enrichment_presets_client_default
+    ///       ON dbo.enrichment_presets (client_id) WHERE is_default = 1;
+    ///
+    /// The two indexes have to come off and go back on: SQL Server refuses
+    /// ALTER COLUMN on a column an index sits on, so widening client_id to
+    /// NULL fails with "The index is dependent on column" while they stand.
+    /// Run the whole thing in one transaction, so a failure halfway cannot
+    /// leave the table without its uniqueness.
+    ///
+    /// Both indexes mean the same thing afterwards: SQL Server treats NULL as
+    /// a value in a unique index, so the global presets are unique among
     /// themselves by name and at most one of them can be the default.
+    ///
+    /// Until the ALTER has run, GET presets returns a 500 naming the three
+    /// columns - the query EF writes selects every mapped column, so one
+    /// missing column fails the whole endpoint rather than one field.
     /// </summary>
     [Table("enrichment_presets")]
     public class EnrichmentPreset
