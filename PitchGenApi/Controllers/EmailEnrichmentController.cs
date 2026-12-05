@@ -1,4 +1,4 @@
-using Microsoft.AspNetCore.Mvc;
+﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using PitchGenApi.Database;
 using PitchGenApi.Model;
@@ -13,7 +13,7 @@ namespace PitchGenApi.Controllers
     /// and the extension talks to the email search through
     /// <see cref="ExtensionController"/>. Neither needed to change for presets
     /// to exist, and neither did — the extension sends no stage list and so
-    /// keeps running all four, exactly as before.
+    /// keeps running every stage in its default order, exactly as before.
     /// </summary>
     [ApiController]
     [Route("api/[controller]")]
@@ -49,7 +49,9 @@ namespace PitchGenApi.Controllers
             public string? Description { get; set; }
             public bool IsSystem { get; set; }
             public bool IsDefault { get; set; }
+            /// <summary>The stages to run, in the order to run them.</summary>
             public List<string> Stages { get; set; } = new();
+
             public string? UpdatedBy { get; set; }
         }
 
@@ -77,38 +79,39 @@ namespace PitchGenApi.Controllers
         // ------------------------------------------------------------ stages
 
         /// <summary>
-        /// The stages a preset can switch on, in the order they run. Served
-        /// rather than hard-coded in the panel so the four names, their order
-        /// and their keys have exactly one home.
+        /// The stages a preset can run, in their default order.
+        ///
+        /// Served rather than hard-coded in the panel so the names, the default
+        /// order, the keys and — now that presets reorder them — which stages
+        /// need what have exactly one home. Adding a sixth stage is an entry in
+        /// <see cref="EmailEnrichmentStages.Definitions"/>; the preset editor
+        /// picks it up from here without being changed.
         /// </summary>
         [HttpGet("stages")]
         public IActionResult GetStages() => Ok(new
         {
             success = true,
-            stages = EmailEnrichmentStages.InOrder.Select(key => new
+
+            // The order is what a preset starts from, not what it is held to.
+            defaultOrder = EmailEnrichmentStages.DefaultOrder,
+
+            stages = EmailEnrichmentStages.Definitions.Select(stage => new
             {
-                key,
-                number = EmailEnrichmentStages.NumberOf(key),
-                label = key switch
-                {
-                    EmailEnrichmentStages.RecentlyFound => "Recently found email",
-                    EmailEnrichmentStages.PrimarySources => "Search primary sources",
-                    EmailEnrichmentStages.OnlineSources => "Search online sources",
-                    EmailEnrichmentStages.HigherSources => "Search higher sources",
-                    _ => key
-                },
-                description = key switch
-                {
-                    EmailEnrichmentStages.RecentlyFound =>
-                        "Reuses an address already found for this person in the last 30 days. Costs nothing to look up.",
-                    EmailEnrichmentStages.PrimarySources =>
-                        "Asks the paid verified-address source. The most reliable answer when it has one.",
-                    EmailEnrichmentStages.OnlineSources =>
-                        "Researches the person on the web and proposes the most likely address.",
-                    EmailEnrichmentStages.HigherSources =>
-                        "Runs behind the online search, and is asked when that came back unsure.",
-                    _ => ""
-                }
+                key = stage.Key,
+
+                // Its position in the default order. A run reports its own
+                // numbers, because a reordered preset makes those two
+                // different things.
+                number = EmailEnrichmentStages.NumberOf(stage.Key),
+                label = stage.Label,
+                description = stage.Description,
+
+                // "finder" produces an address, "verifier" judges one. The
+                // editor needs the difference to warn about a verifier with no
+                // search in front of it.
+                kind = stage.Kind == EmailStageKind.Verifier ? "verifier" : "finder",
+                needsLinkedInUrl = stage.NeedsLinkedInUrl,
+                needsEmail = stage.NeedsEmail
             })
         });
 
@@ -142,11 +145,14 @@ namespace PitchGenApi.Controllers
             if (string.IsNullOrWhiteSpace(dto.Name))
                 return BadRequest(new { success = false, message = "Give the preset a name." });
 
+            // Order-preserving: the sequence the editor sent is the
+            // sequence the run uses, which is the whole point of a reorderable
+            // pipeline. Unknown keys and duplicates are dropped.
             var stages = EmailEnrichmentStages.Normalize(dto.Stages);
 
-            // Normalize turns an empty selection into all four, which is right
-            // for reading a stored row and wrong for saving one: a user who
-            // ticked nothing meant nothing, and should be told rather than
+            // Normalize turns an empty selection into every stage, which is
+            // right for reading a stored row and wrong for saving one: a user
+            // who ticked nothing meant nothing, and should be told rather than
             // quietly given the opposite.
             if (dto.Stages == null || !dto.Stages.Any(EmailEnrichmentStages.IsKnown))
             {

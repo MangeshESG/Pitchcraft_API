@@ -1,4 +1,4 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using PitchGenApi.Database;
 using PitchGenApi.Interfaces;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -263,6 +263,15 @@ builder.Services.AddHttpClient<IHunterEmailService, HunterEmailService>(client =
 builder.Services.AddHttpClient<IProspeoEmailService, ProspeoEmailService>(client =>
 {
     client.Timeout = TimeSpan.FromSeconds(30);
+});
+
+// ZeroBounce, the verification stage. Its timeout sits above the one the
+// service asks ZeroBounce for (ZeroBounce:TimeoutSeconds, 15 by default), so a
+// slow mail server comes back as a verdict of "unknown" — which ZeroBounce does
+// not charge for — rather than as a dead stage.
+builder.Services.AddHttpClient<IZeroBounceEmailService, ZeroBounceEmailService>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(45);
 });
 
 // Audience Assurance. A batch of 50 contacts with web search enabled routinely

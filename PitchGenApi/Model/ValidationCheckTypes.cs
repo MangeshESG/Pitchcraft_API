@@ -135,7 +135,7 @@
                 "Checks against current public evidence whether the person is still at that company in that role."),
             EmailVerification => (
                 "Email Enrichment",
-                "Finds the email address for each contact. If an email already exists and a new one is found, the updated address is provided. There are four stages to this process."),
+                "Finds the email address for each contact. If an email already exists and a new one is found, the updated address is provided. The search runs in stages, and a preset decides which of them run and in what order \u2014 including a final check of whether the address is really deliverable."),
             DataEnhancement => (
                 "Data Enrichment",
                 "Pick the columns you want filled or checked, including your own custom attributes. Add an instruction in your own words, and the AI researches each contact and proposes a value for every column it can. Nothing is written until you accept it."),

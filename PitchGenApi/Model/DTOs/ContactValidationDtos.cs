@@ -262,9 +262,28 @@
     public sealed class EmailStageProgressDto
     {
         public string Stage { get; set; } = "";
+
+        /// <summary>
+        /// Its 1-based position in <em>this run</em>. Presets reorder the
+        /// pipeline, so the same stage is number 3 in one run and number 1 in
+        /// the next.
+        /// </summary>
         public int Number { get; set; }
+
+        /// <summary>
+        /// "finder" or "verifier". The panel needs it to label the counters
+        /// below: a finder hands on the contacts it could not place, and a
+        /// verifier has nobody to hand them to — it simply says the address is
+        /// no good.
+        /// </summary>
+        public string Kind { get; set; } = "finder";
+
         public int Checked { get; set; }
+
+        /// <summary>Addresses found, or — for a verifier — found deliverable.</summary>
         public int Found { get; set; }
+
+        /// <summary>Contacts handed to the stage behind it, or found not deliverable.</summary>
         public int PassedOn { get; set; }
 
         /// <summary>Contacts sitting in this stage right now.</summary>

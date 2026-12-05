@@ -3074,8 +3074,10 @@
             progress.InProgress = byStage.Values.Sum();
 
             // Every stage is reset, not only the ones currently occupied —
-            // otherwise a stage that emptied would keep its last count.
-            foreach (var stage in EmailEnrichmentStages.InOrder)
+            // otherwise a stage that emptied would keep its last count. Read
+            // off the job rather than off the registry, because a preset
+            // decides which stages this run has and in what order.
+            foreach (var stage in job.Stages)
             {
                 if (byStage.ContainsKey(stage) || progress.Stages.Any(s => s.Stage == stage))
                     progress.For(stage).InProgress = byStage.TryGetValue(stage, out var n) ? n : 0;
@@ -3085,12 +3087,12 @@
         }
 
         /// <summary>
-        /// One contact through the four-stage unlock, with a single retry.
+        /// One contact through the unlock pipeline, with a single retry.
         ///
-        /// This is the extension's own chain - the 30-day cache, then Prospeo,
-        /// then an AI web search, then Hunter - run over a list instead of over
-        /// one profile. It is the same service the extension calls, so the two
-        /// can no longer drift apart.
+        /// This is the extension's own chain run over a list instead of over
+        /// one profile: it is the same service the extension calls, so the two
+        /// can no longer drift apart. Which stages it runs, and in what order,
+        /// comes off the job - the preset the run was started with.
         ///
         /// "No address found" is an answer, not a failure, and is never
         /// retried: every stage has already been asked and the second pass
@@ -3122,8 +3124,15 @@
                 Location = contact.country_or_address,
                 CompanyUrl = contact.website,
 
-                // What the preset chose. A run queued before presets existed
-                // has none saved and gets all four, which is what it ran.
+                // Only the verification stage reads this, and only when no
+                // stage in front of it found anything: with the pipeline
+                // reorderable a preset can put verification first, and then the
+                // address on the record is the only one there is to check.
+                Email = contact.email,
+
+                // What the preset chose, in the order it chose. A run queued
+                // before presets existed has none saved and gets every stage in
+                // its default order, which is what it ran.
                 Stages = job.Stages
             };
 
@@ -3254,6 +3263,23 @@
 
             var comments = unlock.Status;
 
+            // ZeroBounce suggests a correction for a misspelt domain, and it is
+            // the most actionable thing this check ever produces. Appended to
+            // the comment rather than written to the contact: a suggestion is
+            // the user's to accept, and nothing here writes a guess over an
+            // address they gave us.
+            //
+            // Only for an address this run is actually reporting — the one it
+            // found, or the one on file when it found none. A verdict about a
+            // candidate some later stage beat is in the admin trace and has no
+            // business in the contact's comments.
+            if (unlock.Verification is { Checked: true, DidYouMean: { Length: > 0 } didYouMean } &&
+                (SameAddressAsSuggested(unlock.Verification.Address, unlock.Email) ||
+                 SameAddressAsSuggested(unlock.Verification.Address, contact.email)))
+            {
+                comments += " Did you mean " + didYouMean + "?";
+            }
+
             // A contact with no address on file gets the discovered one written
             // back. Finding an address and leaving it in a comment where nothing
             // can send to it would waste the lookup, which is the expensive part
@@ -3269,12 +3295,41 @@
                     : comments + " " + reason;
             }
 
+            // What the verification stage made of the address, when the
+            // preset ran it and it reached a verdict.
+            var verdict = unlock.Verification is { Checked: true } reached
+                ? reached
+                : null;
+
+            // A verification that ran on the address already on the record,
+            // because no stage in this preset found a new one. There is nothing
+            // to write back and no credit was spent, but the run did learn
+            // something about the contact and recording it as a flat
+            // "not_found" at 10% would throw that away.
+            var verifiedOnFile = verdict is { AddressFrom: "contact" };
+
             // The cache and Prospeo do not score themselves - they either
             // verified the address or they did not - so a null confidence from
-            // those stages means verified, not unknown.
-            row.EmailValidityConfidence = found ? unlock.Confidence ?? 98 : 10;
-            row.EmailValidityStatus = found ? "found" : "not_found";
-            row.EmailValiditySource = string.IsNullOrWhiteSpace(unlock.Source) ? "none" : unlock.Source;
+            // those stages means verified, not unknown. A verdict from the
+            // verification stage has already been folded into the confidence
+            // the unlock reports, so this needs no special case for the found
+            // path; the on-file path has no unlock confidence of its own and
+            // takes the verdict's.
+            row.EmailValidityConfidence =
+                found ? unlock.Confidence ?? 98
+                : verifiedOnFile ? verdict!.Confidence ?? 10
+                : 10;
+
+            row.EmailValidityStatus =
+                found ? "found"
+                : verifiedOnFile ? "verified_on_file"
+                : "not_found";
+
+            row.EmailValiditySource =
+                !string.IsNullOrWhiteSpace(unlock.Source) ? unlock.Source
+                : verifiedOnFile ? "zerobounce"
+                : "none";
+
             row.EmailValidityComments = comments;
             row.SetSuggestionsJson(
                 ValidationCheckTypes.EmailVerification,
@@ -3309,16 +3364,10 @@
 
             foreach (var step in unlock.StageTrail)
             {
-                var key = step.Name switch
-                {
-                    "cache" => EmailEnrichmentStages.RecentlyFound,
-                    "prospeo" => EmailEnrichmentStages.PrimarySources,
-                    "ai" => EmailEnrichmentStages.OnlineSources,
-                    "hunter" => EmailEnrichmentStages.HigherSources,
-                    // "credit" is not a source, it is the run running out of
-                    // money, and it belongs to no stage's figures.
-                    _ => null
-                };
+                // "credit" is not a source, it is the run running out of
+                // money, and "confidence" is a remark about the winner. Neither
+                // is a stage, so neither matches and neither is counted.
+                var key = EmailEnrichmentStages.FindByTraceName(step.Name)?.Key;
 
                 if (key == null || step.Outcome == "skipped")
                     continue;
@@ -3326,6 +3375,12 @@
                 var stage = progress.For(key);
                 stage.Checked += 1;
 
+                // For a finder, "hit" is an address found and anything else is
+                // a contact handed to the stage behind it. For the verifier the
+                // same two columns read as "deliverable" and "not
+                // deliverable" — it was asked about a contact either way, and
+                // it never hands anybody on. The panel labels them from the
+                // stage's kind; here they are just the two counters.
                 if (step.Outcome == "hit")
                     stage.Found += 1;
                 else
@@ -3376,10 +3431,16 @@
 
         private static void WriteEmailProgress(ContactValidationJob job, EmailRunProgress progress)
         {
-            // In run order, so the panel can lay the pipeline out without
-            // knowing which stage comes after which.
+            // In this run's order, so the panel can lay the pipeline out
+            // without knowing which stage comes after which. The run's order,
+            // not the registry's: a preset that puts Hunter first means the
+            // pipeline should be drawn with Hunter first.
+            var order = job.Stages;
+
             progress.Stages = progress.Stages
-                .OrderBy(s => EmailEnrichmentStages.NumberOf(s.Stage))
+                .OrderBy(s => EmailEnrichmentStages.NumberIn(order, s.Stage) is var n && n > 0
+                    ? n
+                    : int.MaxValue)
                 .ToList();
 
             job.StageProgressJson = System.Text.Json.JsonSerializer.Serialize(progress);
@@ -3408,6 +3469,17 @@
         /// Nothing is offered when the addresses match, when the search found
         /// nothing, or when the field was empty and has just been filled in.
         /// </remarks>
+        /// <summary>
+        /// Whether a verdict was actually about the address being suggested.
+        /// With the stages reorderable, verification can have run on a
+        /// candidate an even later stage then beat, and quoting that verdict
+        /// against the winning address would be a lie.
+        /// </summary>
+        private static bool SameAddressAsSuggested(string? verified, string? suggested) =>
+            !string.IsNullOrWhiteSpace(verified) &&
+            !string.IsNullOrWhiteSpace(suggested) &&
+            string.Equals(verified.Trim(), suggested.Trim(), StringComparison.OrdinalIgnoreCase);
+
         private static string? BuildEmailSuggestion(Contact contact, UnlockEmailResult unlock)
         {
             var stored = contact.email?.Trim();
@@ -3419,21 +3491,32 @@
             if (string.Equals(stored, found, StringComparison.OrdinalIgnoreCase))
                 return null;
 
-            // Which of the four stages actually answered. Worth naming: an
-            // address the cache has held for a month and one a model proposed
-            // this minute deserve different amounts of trust from whoever is
+            // Which stage actually answered. Worth naming: an address found
+            // in primary sources and one proposed by an online search this
+            // minute deserve different amounts of trust from whoever is
             // deciding whether to accept the correction.
-            var source = unlock.Source switch
-            {
-                "cache" => "A previous unlock of this profile",
-                "prospeo" => "Prospeo",
-                "hunter" => "Hunter",
-                "ai" => "An AI web search",
-                _ => "The email search"
-            };
+            //
+            // Named by the stage, not by the supplier standing behind it. The
+            // person reading this is deciding whether to overwrite an address
+            // in their own database, and "Hunter" is not a fact about their
+            // data.
+            var foundBy = EmailEnrichmentStages.FindByTraceName(unlock.Source);
+
+            var source = foundBy == null
+                ? "The email search"
+                : "The " + foundBy.SentenceName + " stage";
 
             var confidence = unlock.Confidence is int score
                 ? $" It is {score}% confident."
+                : "";
+
+            // The verification stage's verdict on the address being offered.
+            // The single most useful sentence on a suggestion: "accept this
+            // correction" and "accept this correction, and it is deliverable"
+            // are not the same offer.
+            var verified = unlock.Verification is { Checked: true } verdict &&
+                           SameAddressAsSuggested(verdict.Address, found)
+                ? " " + verdict.Summary
                 : "";
 
             return ValidationSuggestionJson.Serialize(new[]
@@ -3445,7 +3528,7 @@
                     Current = stored,
                     Suggested = found,
                     Reason = $"{source} returned this address for this person " +
-                             $"instead of the one on file.{confidence}",
+                             $"instead of the one on file.{confidence}{verified}",
                     Status = ValidationSuggestionStatuses.Pending
                 }
             });
@@ -3576,7 +3659,15 @@
                     return new EmailStageProgressDto
                     {
                         Stage = stage,
-                        Number = EmailEnrichmentStages.NumberOf(stage),
+
+                        // Its position in this run, which is what the panel
+                        // shows. A reordered preset makes the registry's own
+                        // numbering the wrong answer.
+                        Number = EmailEnrichmentStages.NumberIn(job.Stages, stage),
+
+                        // So the panel can label the two counters: a finder
+                        // passes contacts on, a verifier does not.
+                        Kind = EmailEnrichmentStages.IsVerifier(stage) ? "verifier" : "finder",
                         Checked = row?.Checked ?? 0,
                         Found = row?.Found ?? 0,
                         PassedOn = row?.PassedOn ?? 0,

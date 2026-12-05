@@ -1,4 +1,4 @@
-using System.Text.Json.Nodes;
+﻿using System.Text.Json.Nodes;
 
 namespace PitchGenApi.Model.DTOs
 {
@@ -11,7 +11,9 @@ namespace PitchGenApi.Model.DTOs
     {
         /// <summary>
         /// "cache", "prospeo", "ai" or "hunter" - the mode that produced the
-        /// email.
+        /// email, or "none" when nothing did. Never "zerobounce": verification
+        /// qualifies an address rather than producing one, so it is a stage in
+        /// the trail below but never the mode.
         /// </summary>
         public string Mode { get; set; } = "";
 
@@ -31,12 +33,66 @@ namespace PitchGenApi.Model.DTOs
         /// </summary>
         public UnlockHunterDiagnostics? Hunter { get; set; }
 
+        /// <summary>
+        /// Set only when the verification stage ran. Null when the preset left
+        /// it out, when no key is configured, or when nothing found an address
+        /// for it to look at.
+        /// </summary>
+        public UnlockZeroBounceDiagnostics? ZeroBounce { get; set; }
+
         public int ElapsedMs { get; set; }
+    }
+
+    /// <summary>
+    /// The verification call, for the admin trace.
+    ///
+    /// The request URL here has already had the API key taken out of it by the
+    /// service — this type is shown in a panel, and a key in a query string is
+    /// a key in a screenshot.
+    /// </summary>
+    public sealed class UnlockZeroBounceDiagnostics
+    {
+        public bool ApiKeyConfigured { get; set; }
+
+        public string Endpoint { get; set; } = "";
+
+        /// <summary>The request URL with the API key replaced by a placeholder.</summary>
+        public string? RequestUrl { get; set; }
+
+        public int? HttpStatus { get; set; }
+
+        /// <summary>The verbatim ZeroBounce response body.</summary>
+        public string? RawResponse { get; set; }
+
+        /// <summary>The address that was put in front of it.</summary>
+        public string? Address { get; set; }
+
+        /// <summary>
+        /// Which stage found that address, or "contact" when nothing found one
+        /// and the address already on the record was verified instead. The
+        /// useful half of a surprising verdict: a bad address from the online
+        /// search and a bad address the customer imported are different
+        /// problems.
+        /// </summary>
+        public string? AddressFrom { get; set; }
+
+        public string? Status { get; set; }
+
+        public string? SubStatus { get; set; }
+
+        /// <summary>The verdict as this unlock reported it.</summary>
+        public string? Verdict { get; set; }
+
+        /// <summary>The 0-100 score the verdict maps to, when it maps to one.</summary>
+        public int? Confidence { get; set; }
+
+        /// <summary>Why this call produced no verdict, when it produced none.</summary>
+        public string? RejectedBecause { get; set; }
     }
 
     public sealed class UnlockStageDiagnostics
     {
-        /// <summary>"cache", "prospeo", "ai" or "hunter".</summary>
+        /// <summary>"cache", "prospeo", "ai", "hunter" or "zerobounce".</summary>
         public string Name { get; set; } = "";
 
         /// <summary>"hit", "miss", "skipped" or "error".</summary>

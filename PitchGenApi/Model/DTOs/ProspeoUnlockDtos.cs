@@ -1,4 +1,4 @@
-using System.Text.Json.Serialization;
+﻿using System.Text.Json.Serialization;
 
 namespace PitchGenApi.Model.DTOs
 {
@@ -15,6 +15,21 @@ namespace PitchGenApi.Model.DTOs
         public string LinkedInUrl { get; set; } = string.Empty;
 
         /// <summary>
+        /// The address already on the contact, when it has one.
+        ///
+        /// Nothing read it until the verification stage existed: every other
+        /// stage is looking for an address and does not care what is on file.
+        /// The verifier does — placed in front of every finder it has nothing
+        /// else to judge, which is the case a preset creates by putting email
+        /// verification first.
+        ///
+        /// Null from the extension, which unlocks addresses for contacts that
+        /// by definition have none yet.
+        /// </summary>
+        [JsonPropertyName("email")]
+        public string? Email { get; set; }
+
+        /// <summary>
         /// Set by the extension's "look it up again from other sources" checkbox.
         /// The 30-day cache sometimes holds a wrong address, so this skips the
         /// cache read and goes straight to Prospeo and then the AI fallback. The
@@ -24,14 +39,17 @@ namespace PitchGenApi.Model.DTOs
         public bool ForceRefresh { get; set; }
 
         /// <summary>
-        /// Which of the four stages to run, from the preset the Enrich panel
-        /// was started with. Null or empty means all four, in order — which is
-        /// what every caller did before presets existed, and is deliberately
-        /// what the extension still gets by never sending this.
+        /// Which stages to run, <em>in the order to run them</em>, from the
+        /// preset the Enrich panel was started with. Null or empty means every
+        /// stage in its default order — which is what every caller did before
+        /// presets existed, and is deliberately what the extension still gets
+        /// by never sending this.
         ///
-        /// Keys come from <see cref="Model.EmailEnrichmentStages"/>. Unknown
-        /// ones are dropped rather than refused: a preset saved against a stage
-        /// that has since been removed should run the rest, not fail.
+        /// This is a sequence, not a set: a preset may put Hunter in front of
+        /// the AI search, or verification first, and the run honours it. Keys
+        /// come from <see cref="Model.EmailEnrichmentStages"/>. Unknown ones
+        /// are dropped rather than refused: a preset saved against a stage that
+        /// has since been removed should run the rest, not fail.
         /// </summary>
         [JsonPropertyName("stages")]
         public List<string>? Stages { get; set; }

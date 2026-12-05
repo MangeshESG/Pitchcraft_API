@@ -1,12 +1,12 @@
-using System.ComponentModel.DataAnnotations;
+﻿using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
 namespace PitchGenApi.Model
 {
     /// <summary>
-    /// A saved choice of which email search stages to run — "all four stages",
-    /// "primary sources only", "a fresh search that ignores recently found
-    /// addresses".
+    /// A saved email search pipeline: which stages to run, and in what order
+    /// — "every stage", "primary sources only", "a fresh search that ignores
+    /// recently found addresses", "just verify the addresses I already have".
     ///
     /// A table of its own rather than a flag on <see cref="EnrichmentPreset"/>,
     /// because the two presets have nothing in common but their shape: that one
@@ -76,10 +76,14 @@ namespace PitchGenApi.Model
         public bool IsSystem { get; set; }
 
         /// <summary>
-        /// The enabled stage keys as a JSON array, read through
-        /// <see cref="Stages"/>. Stored rather than computed because which
-        /// stages exist may grow, and a preset saved today must keep meaning
-        /// what it meant.
+        /// The enabled stage keys as a JSON array, <em>in run order</em>, read
+        /// through <see cref="Stages"/>. Stored rather than computed because
+        /// which stages exist may grow, and a preset saved today must keep
+        /// meaning what it meant.
+        ///
+        /// The array's order is significant. A preset saved before reordering
+        /// existed holds its keys in the default order anyway, so it keeps
+        /// running exactly as it did.
         /// </summary>
         [Column("stages_json")]
         [MaxLength(400)]
@@ -99,9 +103,10 @@ namespace PitchGenApi.Model
         public string? UpdatedBy { get; set; }
 
         /// <summary>
-        /// The stages this preset runs, in run order and without unknown keys.
-        /// A preset whose stages cannot be read runs all four rather than none,
-        /// so a bad row costs accuracy rather than every search it is used for.
+        /// The stages this preset runs, in its own order and without unknown
+        /// keys. A preset whose stages cannot be read runs every stage in the
+        /// default order rather than none, so a bad row costs accuracy rather
+        /// than every search it is used for.
         /// </summary>
         [NotMapped]
         public List<string> Stages

@@ -47,10 +47,15 @@ namespace PitchGenApi.Model
         public string? TargetFieldsJson { get; set; }
 
         /// <summary>
-        /// Which email search stages this run uses, as a JSON array of keys
-        /// from <see cref="EmailEnrichmentStages"/>. Null for every other
-        /// check, and null on an email run queued before presets existed —
-        /// which reads as all four, the behaviour those runs had.
+        /// Which email search stages this run uses, and in which order, as a
+        /// JSON array of keys from <see cref="EmailEnrichmentStages"/>. Null
+        /// for every other check, and null on an email run queued before
+        /// presets existed — which reads as every stage in its default order,
+        /// the behaviour those runs had.
+        ///
+        /// The order is part of the data, not a presentation detail: a preset
+        /// may run Hunter before the AI search, or verification first, and the
+        /// run has to be able to say which it did.
         ///
         /// Copied onto the job rather than referenced by preset id: editing a
         /// preset must not change what a run that is already going is doing,
@@ -77,8 +82,9 @@ namespace PitchGenApi.Model
         public string? StageProgressJson { get; set; }
 
         /// <summary>
-        /// The stages this run should use: what was saved, or all four when
-        /// nothing was.
+        /// The stages this run should use, in the order it should use them:
+        /// what was saved, or every stage in its default order when nothing
+        /// was.
         /// </summary>
         [NotMapped]
         public List<string> Stages

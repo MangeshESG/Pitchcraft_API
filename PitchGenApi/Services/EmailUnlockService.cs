@@ -23,14 +23,29 @@
         string? Size);
 
     /// <summary>
-    /// The four-stage email unlock: the 30-day cache, then Prospeo, then an AI
-    /// web search, then Hunter behind it.
+    /// The email unlock: one pass through whichever stages a preset asked for,
+    /// in the order the preset put them in.
     ///
     /// This used to live in ExtensionController, which made it reachable only
     /// over HTTP by a signed-in extension. It is a service now because the
-    /// Audience Assurance email check runs the same four stages over a whole
-    /// list, in a background job that has no HttpContext to read a claim from
-    /// and no controller to call. Nothing about the stages changed in the move.
+    /// Audience Assurance email check runs the same stages over a whole list,
+    /// in a background job that has no HttpContext to read a claim from and no
+    /// controller to call.
+    ///
+    /// It also used to be a fixed cascade of nested calls — cache, then
+    /// Prospeo, then an AI web search, then Hunter inside it — which is why a
+    /// preset could switch a stage off but never move one. It is now a loop
+    /// over <see cref="EmailEnrichmentStages"/>, with every stage reading what
+    /// the ones before it found out of a shared context. The pipeline it runs
+    /// by default is the same one in the same order, and stops at the first
+    /// stage to produce a confident address exactly as before — the difference
+    /// is that "first" is now a property of the preset rather than of this
+    /// file.
+    ///
+    /// One stage, verification, judges an address instead of finding one. It
+    /// cannot settle a search and never deducts a credit; what it does is
+    /// restate the winning candidate's confidence, which is why it sits last by
+    /// default.
     ///
     /// Credit is deducted per contact, inside CompleteProspeoUnlockAsync and
     /// only once an address has actually been produced. A run that finds
@@ -48,6 +63,14 @@
         private readonly IHunterEmailService _hunterService;
         private readonly IProspeoEmailService _prospeoService;
 
+        /// <summary>
+        /// Verification, the one stage that judges an address rather than
+        /// looking for one. Injected like the rest even though it can never be
+        /// the stage that answers: a preset decides whether it runs, and that
+        /// is not a decision this class gets to pre-empt by not holding it.
+        /// </summary>
+        private readonly IZeroBounceEmailService _zeroBounceService;
+
         public EmailUnlockService(
             IExtensionRepository extensionRepository,
             ContactRepository contactRepository,
@@ -57,7 +80,8 @@
             IAiModelSettingsService aiModelSettings,
             IPromptSettingsService promptSettings,
             IHunterEmailService hunterService,
-            IProspeoEmailService prospeoService)
+            IProspeoEmailService prospeoService,
+            IZeroBounceEmailService zeroBounceService)
         {
             _extensionRepository = extensionRepository;
             _contactRepository = contactRepository;
@@ -68,7 +92,171 @@
             _promptSettings = promptSettings;
             _hunterService = hunterService;
             _prospeoService = prospeoService;
+            _zeroBounceService = zeroBounceService;
         }
+
+        /// <summary>
+        /// One address a stage produced, with how sure that stage was of it.
+        ///
+        /// A list of these replaces the two local variables the AI and Hunter
+        /// stages used to compare against each other. The comparison was always
+        /// "whichever of you scores higher wins"; with the pipeline reorderable
+        /// there can be more than two of them and they can arrive in any order,
+        /// so it has to be a collection rather than a pair.
+        /// </summary>
+        private sealed class EmailCandidate
+        {
+            public string Email { get; init; } = "";
+
+            /// <summary>0-100, on the one scale every stage reports on.</summary>
+            public int Confidence { get; set; }
+
+            /// <summary>A key from <see cref="EmailEnrichmentStages"/>.</summary>
+            public string StageKey { get; init; } = "";
+
+            /// <summary>The short name this stage goes by in the trail: "cache", "prospeo", "ai", "hunter".</summary>
+            public string TraceName { get; init; } = "";
+
+            /// <summary>
+            /// True once the verification stage has restated this candidate's
+            /// confidence. Reported so the trace can say where a figure came
+            /// from.
+            /// </summary>
+            public bool Verified { get; set; }
+
+            /// <summary>
+            /// Whether the stage that produced this address scored it itself.
+            ///
+            /// The cache and Prospeo do not: they either hold a verified
+            /// address or they hold nothing, and the figure they are offered at
+            /// here is this file's reading of "verified", not theirs. That
+            /// distinction has to survive, because the result's Confidence has
+            /// always been null for those two and the extension reads null as
+            /// "no score to show" rather than as zero.
+            /// </summary>
+            public bool SelfScored { get; init; }
+        }
+
+        /// <summary>
+        /// What the stages of one search have learned so far, and the only
+        /// thing they share.
+        ///
+        /// The pipeline used to be a chain of nested calls, each handing the
+        /// next the two or three facts it happened to need: Hunter was reached
+        /// only from inside the AI stage and read its website and its best
+        /// guess straight off the local variables there. That is exactly what
+        /// made the order unchangeable. With this, every stage reads what
+        /// earlier stages found and none of them knows which stage that was —
+        /// so Hunter still gets the AI search's website when the AI search ran
+        /// first, and falls back to the request's own domain when it did not.
+        /// </summary>
+        private sealed class EmailSearchContext
+        {
+            public EmailSearchContext(
+                ProspeoUnlockRequestDto request,
+                UnlockDiagnostics diagnostics,
+                int threshold)
+            {
+                Request = request;
+                Diagnostics = diagnostics;
+                Threshold = threshold;
+            }
+
+            public ProspeoUnlockRequestDto Request { get; }
+
+            public UnlockDiagnostics Diagnostics { get; }
+
+            /// <summary>
+            /// The score at or above which an answer is taken as settled, so
+            /// the finders behind it are not asked. Hunter's configured
+            /// threshold, which is where this number has always come from.
+            /// </summary>
+            public int Threshold { get; }
+
+            public List<EmailCandidate> Candidates { get; } = new();
+
+            /// <summary>
+            /// The address a forced refresh is telling us is wrong. Read by the
+            /// AI stage's ranking and by the tie-break below, so "try again"
+            /// cannot hand back the same answer while some other stage has
+            /// something else to offer.
+            /// </summary>
+            public string? RejectedEmail { get; set; }
+
+            public UnlockCompanyDetails? Company { get; set; }
+
+            /// <summary>
+            /// The AI search's own outcome, kept because Hunter asks it for a
+            /// website. Null until — or unless — that stage runs.
+            /// </summary>
+            public AiEmailSearchOutcome? AiSearch { get; set; }
+
+            /// <summary>The AI stage's trace section, so a later stage can add to its reasoning.</summary>
+            public UnlockAiDiagnostics? Ai { get; set; }
+
+            public UnlockVerificationDetails? Verification { get; set; }
+
+            /// <summary>
+            /// The best answer so far: anything but the address a forced
+            /// refresh rejected, then the highest confidence, then the stage
+            /// that spoke first.
+            ///
+            /// That last rule is what keeps the old behaviour of a tie going to
+            /// the AI search rather than to Hunter — in the default order the
+            /// AI search is added first — without naming either of them.
+            /// </summary>
+            public EmailCandidate? Best => Candidates
+                .OrderBy(candidate => SameAddress(candidate.Email, RejectedEmail))
+                .ThenByDescending(candidate => candidate.Confidence)
+                .FirstOrDefault();
+
+            /// <summary>
+            /// Whether the search can stop asking. A candidate at or above the
+            /// threshold settles it; one below is kept but does not stop the
+            /// stages behind it from trying to beat it.
+            ///
+            /// This reads the candidate's <em>current</em> confidence, which
+            /// the verification stage may have lowered. A preset that puts
+            /// verification in the middle therefore gets a useful consequence
+            /// for free: an address verification has called undeliverable stops
+            /// blocking the finders behind it, and the search carries on
+            /// looking for a better one.
+            /// </summary>
+            public bool IsSettled => Best is { } best && best.Confidence >= Threshold;
+
+            public void Offer(
+                string? email,
+                int confidence,
+                string stageKey,
+                string traceName,
+                bool selfScored)
+            {
+                if (string.IsNullOrWhiteSpace(email))
+                    return;
+
+                Candidates.Add(new EmailCandidate
+                {
+                    Email = email.Trim(),
+                    Confidence = confidence,
+                    StageKey = stageKey,
+                    TraceName = traceName,
+                    SelfScored = selfScored
+                });
+            }
+        }
+
+        /// <summary>
+        /// The name a stage goes by in the trail and in the admin trace.
+        ///
+        /// Deliberately not the registry key. These strings are read by the
+        /// browser extension's trace panel and matched when a run counts what
+        /// each stage achieved, so they are stored data in all but name. It
+        /// lives on the registry entry now rather than in a switch here,
+        /// because the run that reads those figures back has to agree with the
+        /// run that wrote them.
+        /// </summary>
+        private static string TraceNameOf(string stageKey) =>
+            EmailEnrichmentStages.TraceNameOf(stageKey);
 
         public async Task<UnlockEmailResult> UnlockAsync(
             ProspeoUnlockRequestDto request,
@@ -91,18 +279,25 @@
             var diagnostics = new UnlockDiagnostics();
             var totalTimer = System.Diagnostics.Stopwatch.StartNew();
 
-            // The address the cache was holding when a forced refresh came in.
-            // Reported back so the extension can show what was replaced, and kept
-            // out of the AI fallback's candidates so "try again" cannot hand back
-            // the same wrong answer. Null on a normal unlock.
-            string? rejectedEmail = null;
+            // Which stages this caller asked for, and in which order. An absent
+            // list means every stage in its default order, so the extension —
+            // which has never sent one — runs exactly as it always has.
+            var stages = EmailEnrichmentStages.Normalize(request.Stages);
+
+            var context = new EmailSearchContext(
+                request, diagnostics, _hunterService.ConfidenceThreshold);
+
+            void Stage(string name, string outcome, string detail, long elapsedMs) =>
+                diagnostics.Stages.Add(new UnlockStageDiagnostics
+                {
+                    Name = name,
+                    Outcome = outcome,
+                    Detail = detail,
+                    ElapsedMs = (int)elapsedMs
+                });
 
             UnlockEmailResult Finish(UnlockEmailResult result, string mode, string reason)
             {
-                // A later stage can name the mode itself - the AI fallback does
-                // when Hunter's address beats the model's - and the caller here
-                // cannot know that happened. Only fill in the mode it passed
-                // when nothing downstream has claimed one.
                 if (string.IsNullOrEmpty(diagnostics.Mode))
                 {
                     diagnostics.Mode = mode;
@@ -117,7 +312,14 @@
                 // from the chain goes through here, so a failed or found-nothing
                 // search reports its cost too - it was billed either way.
                 result.AiUsage = diagnostics.Ai?.Usage;
-                result.PreviousEmail = rejectedEmail;
+                result.PreviousEmail = context.RejectedEmail;
+
+                // Contact data, not a trace: what the search learned about the
+                // employer, and what it made of the address. Both go to every
+                // caller. Nothing found at all is reported as nothing, not as
+                // an empty shape the extension has to test three fields of.
+                result.Company = context.Company?.HasAny == true ? context.Company : null;
+                result.Verification = context.Verification;
 
                 // The stage names and outcomes only — no prompt, no raw reply.
                 // Unlike the trace above this goes to every caller, because a
@@ -133,30 +335,14 @@
                 return result;
             }
 
-            void Stage(string name, string outcome, string detail, long elapsedMs) =>
-                diagnostics.Stages.Add(new UnlockStageDiagnostics
-                {
-                    Name = name,
-                    Outcome = outcome,
-                    Detail = detail,
-                    ElapsedMs = (int)elapsedMs
-                });
-
-            // Which stages this caller asked for. An absent list means all
-            // four, so the extension — which has never sent one — runs exactly
-            // as it always has.
-            var stages = EmailEnrichmentStages.Normalize(request.Stages);
-
-            bool Runs(string stage) => stages.Contains(stage);
-
             // Announced as each stage begins, for a caller counting where its
             // contacts are. Wrapped because a progress callback must never be
             // the reason a paid lookup fails.
-            void Beginning(string stage)
+            void Beginning(string stageKey)
             {
                 try
                 {
-                    onStageStart?.Invoke(stage);
+                    onStageStart?.Invoke(stageKey);
                 }
                 catch
                 {
@@ -175,124 +361,373 @@
                     "Stopped before any lookup: the client has no unlock credit.");
             }
 
-            if (string.IsNullOrWhiteSpace(request.LinkedInUrl))
+            // ----------------------------------------------------- the pipeline
+            // One pass, in the preset's order. Each stage decides for itself
+            // whether it has anything to work with, and adds exactly one entry
+            // to the trail either way: "asked and it had nothing" and "never
+            // asked" are different facts, and the run's figures are counted
+            // from the difference.
+            foreach (var stageKey in stages)
             {
-                // The cache is keyed on the LinkedIn URL and Prospeo matches on
-                // one, so neither stage can say anything about a contact that
-                // has none. The extension always has one; a bulk validation list
-                // is full of contacts that do not, and turning those away would
-                // fail them for a field the check was never about.
-                Stage("cache", "skipped",
-                    "No LinkedIn URL, so the 30-day cache could not be checked.", 0);
-                Stage("prospeo", "skipped",
-                    "No LinkedIn URL, so Prospeo could not be asked.", 0);
+                var definition = EmailEnrichmentStages.Find(stageKey);
+
+                if (definition == null)
+                    continue;
+
+                var traceName = TraceNameOf(stageKey);
+
+                // A finder has nothing to add once an earlier one has answered
+                // confidently. This is the old cascade's "stop at the first
+                // stage that produces an address", stated as a rule instead of
+                // as a return statement — which is what lets the stages be
+                // reordered at all.
+                if (definition.Kind == EmailStageKind.Finder && context.IsSettled)
+                {
+                    Stage(traceName, "skipped",
+                        "An earlier stage already found " + context.Best!.Email +
+                        " at " + context.Best.Confidence + "%, at or above the " +
+                        context.Threshold + "% threshold, so this stage was not asked.", 0);
+
+                    continue;
+                }
+
+                if (definition.NeedsLinkedInUrl && string.IsNullOrWhiteSpace(request.LinkedInUrl))
+                {
+                    // The cache is keyed on the LinkedIn URL and Prospeo matches
+                    // on one, so neither can say anything about a contact that
+                    // has none. The extension always has one; a bulk list is
+                    // full of contacts that do not, and turning those away would
+                    // fail them for a field the check was never about.
+                    Stage(traceName, "skipped",
+                        "This contact has no LinkedIn URL, which is the only thing this stage can look up.", 0);
+
+                    continue;
+                }
+
+                Beginning(stageKey);
+
+                switch (stageKey)
+                {
+                    case EmailEnrichmentStages.RecentlyFound:
+                        await RunRecentlyFoundStageAsync(context, Stage);
+                        break;
+
+                    case EmailEnrichmentStages.PrimarySources:
+                        await RunPrimarySourcesStageAsync(context, Stage, cancellationToken);
+                        break;
+
+                    case EmailEnrichmentStages.OnlineSources:
+                        await RunOnlineSourcesStageAsync(context, Stage);
+                        break;
+
+                    case EmailEnrichmentStages.HigherSources:
+                        await RunHigherSourcesStageAsync(context, Stage);
+                        break;
+
+                    case EmailEnrichmentStages.EmailVerification:
+                        await RunEmailVerificationStageAsync(context, stages, Stage, cancellationToken);
+                        break;
+                }
+            }
+
+            // ------------------------------------------------------- the answer
+            var winner = context.Best;
+
+            // Nothing found at all. The verification stage may still have had
+            // something to say — about the address already on the contact — and
+            // saying it is the only value this run produced, so it goes in the
+            // status rather than onto the floor.
+            if (winner == null)
+            {
+                await ForgetRejectedCacheEntryAsync(request, context.RejectedEmail, diagnostics);
+
+                var verifiedOnFile =
+                    context.Verification is { Checked: true, AddressFrom: "contact" };
+
+                // Verification ran with nothing to look at: no stage found an
+                // address and the contact had none. Worth saying plainly,
+                // because unlike "we looked and found nothing" it is a preset
+                // the user can change.
+                var nothingToVerify =
+                    context.Verification is { Checked: false, Address: null };
+
+                var failureStatus =
+                    verifiedOnFile
+                        ? "No new address was found. The address already on this contact was " +
+                          "checked — " + context.Verification!.Summary + " No credit was deducted."
+                    : nothingToVerify
+                        // The summary is already a whole explanation of both
+                        // halves - nothing found, and nothing to check - so it
+                        // stands on its own rather than being bolted onto the
+                        // general sentence.
+                        ? context.Verification!.Summary + " No credit was deducted."
+                        : "No email address was found by any of the stages this preset runs. " +
+                          "No credit was deducted.";
 
                 return Finish(
-                    await CompleteAiFallbackUnlockAsync(request, diagnostics, null, stages, onStageStart),
-                    "ai",
-                    "No LinkedIn URL, so the search started at the AI stage.");
+                    UnlockEmailResult.Failed(request.ContactID, failureStatus),
+                    "none",
+                    verifiedOnFile
+                        ? "No stage produced an address, so verification fell back to the one on file."
+                        : "Every stage this preset runs was asked and none had an address.");
             }
 
-            // ------------------------------------------------------- mode 1: cache
-            if (Runs(EmailEnrichmentStages.RecentlyFound))
-                Beginning(EmailEnrichmentStages.RecentlyFound);
-
-            var cacheTimer = System.Diagnostics.Stopwatch.StartNew();
-
-            // Not even read when the stage is off: a preset that says "don't
-            // reuse a recently found address" must not serve one, and reading
-            // it only to discard it invites exactly that mistake later.
-            var cachedEmail = Runs(EmailEnrichmentStages.RecentlyFound)
-                ? await _extensionRepository.GetProspeoUnlockedEmailAsync(request.LinkedInUrl)
-                : null;
-
-            cacheTimer.Stop();
-
-            if (!Runs(EmailEnrichmentStages.RecentlyFound))
+            // How sure the winning stage is of its own answer, on the 0-100
+            // scale every stage uses. Reported to the caller rather than acted
+            // on: an address the search is only half sure of is still worth
+            // showing, as long as the person deciding what to do with it is
+            // told as much.
+            if (winner.Confidence < context.Threshold)
             {
-                Stage("cache", "skipped",
-                    "The preset does not include the recently found email stage.",
-                    cacheTimer.ElapsedMilliseconds);
+                Stage("confidence", "miss",
+                    "The best address found was " + winner.Email + " at " + winner.Confidence +
+                    "%, below the " + context.Threshold + "% mark, so it is returned with its " +
+                    "confidence shown rather than presented as confirmed.",
+                    0);
             }
-            else if (request.ForceRefresh)
+
+            var repeatedRejected = SameAddress(winner.Email, context.RejectedEmail);
+
+            if (repeatedRejected &&
+                context.Ai != null &&
+                winner.StageKey == EmailEnrichmentStages.OnlineSources)
             {
-                // The caller ticked "look it up again from other sources", so the
-                // cached address is read but never served - Prospeo and then the
-                // AI fallback answer instead, and whatever they return overwrites
+                context.Ai.ChoiceReason +=
+                    " This is the same address the cache held; the fresh lookup found nothing else.";
+            }
+
+            if (diagnostics.Hunter is { } hunterTrace)
+            {
+                hunterTrace.Preferred = winner.StageKey == EmailEnrichmentStages.HigherSources;
+                hunterTrace.ComparisonReason = DescribeComparison(context, winner);
+            }
+
+            var completed = await CompleteUnlockAsync(request, winner.Email);
+
+            if (!completed)
+            {
+                var noCredit = UnlockEmailResult.NoCredit(
+                    request.ContactID,
+                    "Email was found, but unlock could not complete because credit was unavailable.");
+
+                noCredit.Confidence = ReportedConfidence(winner);
+                noCredit.ConfidenceThreshold = context.Threshold;
+
+                return Finish(noCredit, winner.TraceName,
+                    "An address was found but the credit could not be deducted.");
+            }
+
+            var status = DescribeSuccess(winner, repeatedRejected);
+
+            // The verdict rides on the status because that is what a bulk run
+            // stores as the contact's comment and what the extension shows. An
+            // address this stage called undeliverable is still returned: the run
+            // paid to find it, and whether to keep it is the user's call rather
+            // than this method's.
+            //
+            // Only when the verdict was about this address. With the stages
+            // reorderable, verification can run in the middle of a pipeline on
+            // a candidate a later stage then beats, and quoting that verdict
+            // against the winner would describe the wrong address.
+            if (context.Verification is { Checked: true } verdict &&
+                SameAddress(verdict.Address, winner.Email))
+            {
+                status += " " + verdict.Summary;
+            }
+
+            var result = UnlockEmailResult.Succeeded(
+                request.ContactID,
+                winner.Email,
+                status,
+                winner.TraceName);
+
+            result.Confidence = ReportedConfidence(winner);
+            result.ConfidenceThreshold = context.Threshold;
+
+            // Only a cache answer is worth retrying: every other stage has
+            // already been asked everything it knows.
+            result.CanRetryFromOtherSources =
+                winner.StageKey == EmailEnrichmentStages.RecentlyFound;
+
+            return Finish(result, winner.TraceName, DescribeMode(context, winner));
+        }
+
+        /// <summary>
+        /// The confidence to report to the caller: null from a stage that does
+        /// not score itself, because that is what the field has always meant
+        /// and the extension renders null as "no score to show".
+        ///
+        /// A verdict from the verification stage counts as a score, whichever
+        /// stage found the address — it is an answer from a mail server rather
+        /// than this file's reading of "verified".
+        /// </summary>
+        private static int? ReportedConfidence(EmailCandidate winner) =>
+            winner.SelfScored || winner.Verified ? winner.Confidence : null;
+
+        /// <summary>Which stage won, and how, for the trace's one-line summary.</summary>
+        private static string DescribeMode(EmailSearchContext context, EmailCandidate winner)
+        {
+            var others = context.Candidates.Count - 1;
+
+            var how = winner.Verified
+                ? "verification put it at " + winner.Confidence + "%"
+                : "it scored " + winner.Confidence + "%";
+
+            return others <= 0
+                ? "The " + winner.TraceName + " stage was the only one to produce an address, and " + how + "."
+                : "The " + winner.TraceName + " stage's address won against " + others +
+                  " other candidate(s): " + how + ".";
+        }
+
+        /// <summary>
+        /// Hunter's section of the trace says how it fared against the model.
+        /// Kept because the extension's trace panel reads it, and restated here
+        /// in terms of the candidate list rather than the two local variables it
+        /// used to be computed from.
+        /// </summary>
+        private static string DescribeComparison(EmailSearchContext context, EmailCandidate winner)
+        {
+            var hunter = context.Candidates
+                .FirstOrDefault(candidate => candidate.StageKey == EmailEnrichmentStages.HigherSources);
+
+            var model = context.Candidates
+                .FirstOrDefault(candidate => candidate.StageKey == EmailEnrichmentStages.OnlineSources);
+
+            if (hunter == null && model == null)
+                return "Neither stage produced an address.";
+
+            if (hunter == null)
+                return "Hunter had nothing to compare, so the model's answer stands.";
+
+            if (model == null)
+                return "The model had no candidate, so Hunter's answer is the only one.";
+
+            return winner.StageKey == EmailEnrichmentStages.HigherSources
+                ? "Hunter scored " + hunter.Confidence + " against the model's " +
+                  model.Confidence + ", so Hunter's address was used."
+                : "The model's " + model.Confidence + " was not beaten by Hunter's " +
+                  hunter.Confidence + ", so the model's address was used.";
+        }
+
+        /// <summary>
+        /// The sentence the caller shows the user.
+        ///
+        /// Built from the stage's own name, never from the supplier behind it.
+        /// This string ends up in a contact's comments column, where "Email
+        /// found by AI fallback" and "Email found by Hunter" told a customer
+        /// which company we had bought the answer from and nothing about the
+        /// answer. A new stage gets the general wording for free.
+        /// </summary>
+        private static string DescribeSuccess(EmailCandidate winner, bool repeatedRejected)
+        {
+            if (repeatedRejected)
+            {
+                return "The fresh search returned the same address that was already on file, " +
+                       "and one credit was deducted.";
+            }
+
+            var stage = EmailEnrichmentStages.SentenceNameOf(winner.StageKey);
+
+            return winner.StageKey switch
+            {
+                // Two stages get their own wording because what they did is not
+                // "found it here": one reused an address an earlier search had
+                // already paid for, and one returned an address it had verified
+                // itself.
+                EmailEnrichmentStages.RecentlyFound =>
+                    "Email reused from a search for this person in the last 30 days, " +
+                    "and one credit deducted.",
+
+                EmailEnrichmentStages.PrimarySources =>
+                    "Verified email found in primary sources and one credit deducted.",
+
+                _ =>
+                    "Email found in " + stage +
+                    ", unlock history saved and one credit deducted."
+            };
+        }
+
+        // -------------------------------------------------------------- stages
+
+        /// <summary>
+        /// The 30-day unlock cache: an address already found for this LinkedIn
+        /// URL, reused rather than paid for again.
+        ///
+        /// Offered at 100% so nothing behind it is asked, which is what the old
+        /// chain achieved by returning on the spot. A forced refresh reads the
+        /// cache but refuses to serve it, and what it was holding becomes the
+        /// address every later stage is told not to repeat.
+        /// </summary>
+        private async Task RunRecentlyFoundStageAsync(
+            EmailSearchContext context,
+            Action<string, string, string, long> stage)
+        {
+            var request = context.Request;
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+
+            var cachedEmail = await _extensionRepository
+                .GetProspeoUnlockedEmailAsync(request.LinkedInUrl);
+
+            timer.Stop();
+
+            if (request.ForceRefresh)
+            {
+                // The caller ticked "look it up again from other sources", so
+                // the cached address is read but never served - the stages
+                // behind it answer instead, and whatever they return overwrites
                 // the cache row.
-                rejectedEmail = string.IsNullOrWhiteSpace(cachedEmail)
+                context.RejectedEmail = string.IsNullOrWhiteSpace(cachedEmail)
                     ? null
                     : cachedEmail.Trim();
 
-                Stage("cache", "skipped",
-                    rejectedEmail == null
+                stage("cache", "skipped",
+                    context.RejectedEmail == null
                         ? "A fresh lookup was requested; the cache held nothing for this URL anyway."
                         : "A fresh lookup was requested, so the cached address '" +
-                          rejectedEmail + "' was not served.",
-                    cacheTimer.ElapsedMilliseconds);
+                          context.RejectedEmail + "' was not served.",
+                    timer.ElapsedMilliseconds);
+
+                return;
             }
-            else if (!string.IsNullOrWhiteSpace(cachedEmail))
+
+            if (string.IsNullOrWhiteSpace(cachedEmail))
             {
-                Stage("cache", "hit",
-                    "This LinkedIn URL was unlocked in the last 30 days; no external call was made.",
-                    cacheTimer.ElapsedMilliseconds);
-
-                var cachedCompleted = await _extensionRepository.CompleteProspeoUnlockAsync(
-                    request.ContactID,
-                    request.ClientID,
-                    request.LinkedInUrl,
-                    cachedEmail);
-
-                var cachedResult = cachedCompleted
-                    ? UnlockEmailResult.Succeeded(
-                        request.ContactID,
-                        cachedEmail,
-                        "Email reused from the 30-day unlock cache and one credit deducted.",
-                        "cache")
-                    : UnlockEmailResult.NoCredit(
-                        request.ContactID,
-                        "No unlock credit is available. Please buy credits to unlock this email.");
-
-                // Only a cache answer is worth retrying: Prospeo and the AI
-                // fallback have already been asked everything they know.
-                cachedResult.CanRetryFromOtherSources = cachedCompleted;
-
-                return Finish(cachedResult,
-                    "cache",
-                    "Served from the 30-day unlock cache. Prospeo and the AI fallback were never called.");
-            }
-            else
-            {
-                Stage("cache", "miss",
+                stage("cache", "miss",
                     "No unlock for this LinkedIn URL in the last 30 days.",
-                    cacheTimer.ElapsedMilliseconds);
+                    timer.ElapsedMilliseconds);
+
+                return;
             }
 
-            // ----------------------------------------------------- mode 2: Prospeo
-            // The call itself lives in IProspeoEmailService, shared with the
-            // Audience Assurance email check. Everything around it — the cache,
-            // the credit and this trace — is specific to the unlock and stays
-            // here.
-            if (!Runs(EmailEnrichmentStages.PrimarySources))
-            {
-                Stage("prospeo", "skipped",
-                    "The preset does not include the primary sources stage.", 0);
+            stage("cache", "hit",
+                "This LinkedIn URL was unlocked in the last 30 days; no external call was made.",
+                timer.ElapsedMilliseconds);
 
-                // Straight on to the AI search, which carries Hunter behind it
-                // and already honours the stage list itself.
-                return Finish(
-                    await CompleteAiFallbackUnlockAsync(request, diagnostics, rejectedEmail, stages, onStageStart),
-                    "ai",
-                    "The preset skips primary sources, so the search started at the online stage.");
-            }
+            // 98 rather than null: the cache does not score itself, and the one
+            // scale every stage reports on has no room for "did not say". The
+            // figure is the same 98 the validation row has always stored for a
+            // stage that answers yes or no, so nothing downstream sees a
+            // different number than it used to; selfScored false is what keeps
+            // it out of the result's own Confidence.
+            context.Offer(
+                cachedEmail, 98, EmailEnrichmentStages.RecentlyFound, "cache", selfScored: false);
+        }
 
-            Beginning(EmailEnrichmentStages.PrimarySources);
-
+        /// <summary>
+        /// Prospeo, the paid verified-address source. The call itself lives in
+        /// IProspeoEmailService, shared with the extension; the trace and the
+        /// candidate are this stage's business.
+        /// </summary>
+        private async Task RunPrimarySourcesStageAsync(
+            EmailSearchContext context,
+            Action<string, string, string, long> stage,
+            CancellationToken cancellationToken)
+        {
             var lookup = await _prospeoService.FindEmailAsync(
-                request.LinkedInUrl,
+                context.Request.LinkedInUrl,
                 cancellationToken);
 
-            var prospeo = new UnlockProspeoDiagnostics
+            context.Diagnostics.Prospeo = new UnlockProspeoDiagnostics
             {
                 ApiKeyConfigured = lookup.ApiKeyConfigured,
                 Endpoint = lookup.Endpoint,
@@ -303,7 +738,6 @@
                 EmailStatus = lookup.EmailStatus,
                 RejectedBecause = lookup.RejectedBecause
             };
-            diagnostics.Prospeo = prospeo;
 
             if (!lookup.Found)
             {
@@ -315,57 +749,423 @@
                     : lookup.HttpStatus is null or >= 400 ? "error"
                     : "miss";
 
-                var modeReason =
-                    !lookup.ApiKeyConfigured
-                        ? "Prospeo was skipped because no API key is configured, so the AI fallback ran."
-                    : outcome == "error"
-                        ? "The Prospeo call did not complete, so the AI fallback ran."
-                        : "Prospeo had no verified address, so the AI fallback ran.";
-
-                Stage("prospeo", outcome,
+                stage("prospeo", outcome,
                     lookup.RejectedBecause ?? "Prospeo returned no usable address.",
                     lookup.ElapsedMs);
 
-                return Finish(
-                    await CompleteAiFallbackUnlockAsync(request, diagnostics, rejectedEmail, stages, onStageStart),
-                    "ai",
-                    modeReason);
+                return;
             }
 
-            Stage("prospeo", "hit", "Prospeo returned a verified address.", lookup.ElapsedMs);
+            stage("prospeo", "hit", "Prospeo returned a verified address.", lookup.ElapsedMs);
 
-            var email = lookup.Email!;
+            // only_verified_email is set on every Prospeo request, so there is
+            // no middle confidence to interpret: it either verified the address
+            // or returned nothing. Offered at the same 98 as the cache, and for
+            // the same reason.
+            context.Offer(
+                lookup.Email, 98, EmailEnrichmentStages.PrimarySources, "prospeo", selfScored: false);
+        }
 
-            var completed = await _extensionRepository.CompleteProspeoUnlockAsync(
-                request.ContactID,
-                request.ClientID,
-                request.LinkedInUrl,
-                email);
+        /// <summary>
+        /// The AI web search. Also the only stage that learns anything about the
+        /// employer, which is why it writes to the shared company details even
+        /// on the runs where it finds no address.
+        /// </summary>
+        private async Task RunOnlineSourcesStageAsync(
+            EmailSearchContext context,
+            Action<string, string, string, long> stage)
+        {
+            var request = context.Request;
 
-            if (!completed)
+            var aiRequest = new FindEmailAiRequestDto
             {
-                return Finish(
-                    UnlockEmailResult.NoCredit(
-                        request.ContactID,
-                        "No unlock credit is available. Please buy credits to unlock this email."),
-                    "prospeo",
-                    "Prospeo found the address but the credit could not be deducted.");
+                ClientId = request.ClientID,
+                FullName = request.Name,
+                JobTitle = request.JobTitle,
+                Company = request.CompanyName,
+                Location = request.Location,
+                ProfileUrl = request.LinkedInUrl,
+                CompanyUrl = request.CompanyUrl ?? request.Domain
+            };
+
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+
+            // Zero prevents the model service from deducting. Completion
+            // elsewhere atomically deducts once, and only after a usable email
+            // has actually been returned.
+            var aiSearch = await FindEmailWithAiCoreAsync(aiRequest, 0);
+
+            timer.Stop();
+
+            context.AiSearch = aiSearch;
+
+            // Contact data rather than a trace, so it survives onto results that
+            // found no address: a search that found nobody's email still learned
+            // who the person works for, and that is worth saving.
+            if (aiSearch.Company != null)
+            {
+                context.Company ??= new UnlockCompanyDetails();
+                context.Company.Website ??= aiSearch.Company.Website;
+                context.Company.Industry ??= aiSearch.Company.Industry;
+                context.Company.Size ??= aiSearch.Company.Size;
             }
 
-            var sameAsRejected = rejectedEmail != null &&
-                string.Equals(email, rejectedEmail, StringComparison.OrdinalIgnoreCase);
+            var ai = new UnlockAiDiagnostics
+            {
+                Provider = ProviderLabel(aiSearch.ModelName),
+                Model = aiSearch.ModelName ?? "",
+                Prompt = aiSearch.FinalPrompt ?? "",
+                Raw = aiSearch.SearchResult?.Content ?? "",
+                Results = ToJsonNode(aiSearch.Results),
 
-            return Finish(
-                UnlockEmailResult.Succeeded(
-                    request.ContactID,
-                    email,
-                    sameAsRejected
-                        ? "Prospeo re-verified the same address that was cached, and one credit was deducted."
-                        : "Verified email unlocked and one credit deducted."),
-                "prospeo",
-                sameAsRejected
-                    ? "Prospeo was asked again and returned the same verified address the cache held."
-                    : "Prospeo returned a verified address, so the AI fallback never ran.");
+                // Its own instance, not the shared one: that one can pick up a
+                // website from Hunter, and this section reports what the model
+                // itself said.
+                Company = aiSearch.Company == null ? null : new UnlockCompanyDetails
+                {
+                    Website = aiSearch.Company.Website,
+                    Industry = aiSearch.Company.Industry,
+                    Size = aiSearch.Company.Size
+                },
+                IsSuccess = aiSearch.SearchResult?.IsSuccess ?? false,
+                Usage = aiSearch.SearchResult == null ? null : new UnlockAiUsage
+                {
+                    PromptTokens = aiSearch.SearchResult.PromptTokens,
+                    CompletionTokens = aiSearch.SearchResult.CompletionTokens,
+                    SearchTokens = aiSearch.SearchResult.SearchTokens,
+                    TotalTokens = aiSearch.SearchResult.TotalTokens,
+                    CurrentCost = aiSearch.SearchResult.CurrentCost,
+                    CachedTokens = aiSearch.SearchResult.CachedTokens,
+                    WebSearchCalls = aiSearch.SearchResult.WebSearchCalls
+                }
+            };
+
+            context.Diagnostics.Ai = ai;
+            context.Ai = ai;
+
+            if (!aiSearch.SearchResult.IsSuccess)
+            {
+                // The model failing is not the end of the road: the stages
+                // behind it are still worth asking, so this records the failure
+                // and the loop carries on.
+                ai.ChoiceReason = "The model call itself failed.";
+
+                stage("ai", "error",
+                    "The " + ai.Provider + " call failed (" + ai.Model + ").",
+                    timer.ElapsedMilliseconds);
+
+                return;
+            }
+
+            // On a forced refresh the cached address is the one the caller is
+            // telling us is wrong, so it sorts last - it is still kept, because
+            // a wrong-looking address beats returning nothing at all. After that
+            // a direct address beats a guessed pattern, then the model's own
+            // confidence decides, and ties keep the order the model returned.
+            var ranked = aiSearch.Results
+                .OfType<JObject>()
+                .Select((item, index) => new
+                {
+                    Email = item["email"]?.Value<string>()?.Trim(),
+                    Type = item["type"]?.Value<string>() ?? "",
+                    Confidence = item["confidence"]?.Value<int>() ?? 0,
+                    Index = index
+                })
+                .Where(item => !string.IsNullOrWhiteSpace(item.Email) &&
+                    System.Net.Mail.MailAddress.TryCreate(item.Email, out _))
+                .OrderBy(item => SameAddress(item.Email, context.RejectedEmail))
+                .ThenByDescending(item =>
+                    string.Equals(item.Type, "direct", StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(item => item.Confidence)
+                .ThenBy(item => item.Index)
+                .ToList();
+
+            var chosen = ranked.FirstOrDefault();
+
+            if (chosen == null || string.IsNullOrWhiteSpace(chosen.Email))
+            {
+                ai.ChoiceReason = aiSearch.Results.Count == 0
+                    ? "The model returned no candidates."
+                    : "The model returned " + aiSearch.Results.Count +
+                        " candidate(s), none of them a valid address.";
+
+                stage("ai", "miss", ai.ChoiceReason, timer.ElapsedMilliseconds);
+
+                return;
+            }
+
+            ai.ChosenEmail = chosen.Email;
+            ai.ChoiceReason = "Picked from " + ranked.Count +
+                " valid candidate(s): type '" + chosen.Type +
+                "', confidence " + chosen.Confidence + ".";
+
+            stage("ai", "hit", ai.ChoiceReason, timer.ElapsedMilliseconds);
+
+            context.Offer(
+                chosen.Email, chosen.Confidence, EmailEnrichmentStages.OnlineSources, "ai",
+                selfScored: true);
+        }
+
+        /// <summary>
+        /// Hunter.io. It used to be reachable only from inside the AI stage and
+        /// read that stage's website and best guess off its local variables; now
+        /// it reads the same two facts out of the shared context, which is what
+        /// lets a preset run it first.
+        ///
+        /// Run first it has no AI website to work from and falls back to the
+        /// request's own domain — which is exactly what it does today on a
+        /// search where the model reported no website.
+        /// </summary>
+        private async Task RunHigherSourcesStageAsync(
+            EmailSearchContext context,
+            Action<string, string, string, long> stage)
+        {
+            var request = context.Request;
+            var best = context.Best;
+
+            var triggerReason = best == null
+                ? "No stage in front of this one produced a usable address."
+                : "The best address so far was only " + best.Confidence + "% confident, below the " +
+                  context.Threshold + "% threshold.";
+
+            var lookup = await _hunterService.FindEmailAsync(new HunterLookupRequest
+            {
+                FullName = request.Name,
+
+                // Whichever stage researched this person is the one to trust on
+                // the website. What the extension scraped comes last: on a
+                // profile with no website on the page it is the company's
+                // LinkedIn URL, and Hunter cannot find anybody at linkedin.com.
+                AiWebsite = context.Company?.Website,
+
+                // A low-confidence guess is still usually right about the
+                // employer, so its domain stands in when nothing reported a
+                // website.
+                EmailHint = best?.Email,
+                Domain = request.Domain,
+                CompanyUrl = request.CompanyUrl,
+                Company = request.CompanyName
+            });
+
+            var hunterDiagnostics = new UnlockHunterDiagnostics
+            {
+                ApiKeyConfigured = lookup.ApiKeyConfigured,
+                Endpoint = lookup.Endpoint,
+                RequestUrl = lookup.RequestUrl,
+                HttpStatus = lookup.HttpStatus,
+                RawResponse = lookup.RawResponse,
+                TriggeredAtConfidence = best?.Confidence ?? 0,
+                ConfidenceThreshold = context.Threshold,
+                TriggerReason = triggerReason,
+                Email = lookup.Email,
+                Score = lookup.Score,
+                VerificationStatus = lookup.VerificationStatus,
+                Domain = lookup.Domain,
+                DomainSource = lookup.DomainSource,
+                Position = lookup.Position,
+                SourceCount = lookup.SourceCount,
+                RejectedBecause = lookup.RejectedBecause
+            };
+
+            context.Diagnostics.Hunter = hunterDiagnostics;
+
+            // Hunter is asked about a domain, so a lookup that got that far
+            // knows the company website even when nothing else reported one.
+            // Only ever fills a gap - a homepage from the model is a better
+            // answer than a bare mail domain.
+            if (!string.IsNullOrWhiteSpace(lookup.Domain) &&
+                string.IsNullOrWhiteSpace(context.Company?.Website))
+            {
+                context.Company ??= new UnlockCompanyDetails();
+                context.Company.Website = lookup.Domain;
+            }
+
+            // "skipped" is for the stage never reaching Hunter at all - no key,
+            // or nothing to search with. Once a request went out, an answer
+            // without an address is a miss and a bad response is an error. An
+            // address Hunter scores below the threshold is a miss too: it is
+            // kept as a candidate but cannot settle the search on its own.
+            var outcome =
+                lookup.Found && lookup.Score >= context.Threshold ? "hit"
+                : lookup.Found ? "miss"
+                : !lookup.ApiKeyConfigured ? "skipped"
+                : string.IsNullOrEmpty(lookup.RequestUrl) ? "skipped"
+                : lookup.HttpStatus is >= 200 and < 300 ? "miss"
+                : "error";
+
+            stage("hunter", outcome,
+                triggerReason + " " +
+                (!lookup.Found
+                    ? lookup.RejectedBecause ?? "Hunter returned nothing usable."
+                    : lookup.Score >= context.Threshold
+                        ? "Hunter returned " + lookup.Email + " with a score of " + lookup.Score + "."
+                        : "Hunter returned " + lookup.Email + " but scored it " + lookup.Score +
+                          "%, below the " + context.Threshold +
+                          "% threshold, so it cannot settle the search on its own."),
+                lookup.ElapsedMs);
+
+            if (lookup.Found)
+            {
+                context.Offer(
+                    lookup.Email, lookup.Score, EmailEnrichmentStages.HigherSources, "hunter",
+                    selfScored: true);
+            }
+        }
+
+        /// <summary>
+        /// ZeroBounce: is the address real and deliverable?
+        ///
+        /// The one stage that produces no address. It judges the best address
+        /// the stages in front of it found and restates that candidate's
+        /// confidence as the verdict — a model that was 70% sure of an address
+        /// ZeroBounce says does not exist was not 70% right.
+        ///
+        /// Placed first in a preset it has nothing found to judge, so it falls
+        /// back to the address already on the contact. With neither it has
+        /// nothing to do and says so, naming the preset as the thing to change:
+        /// that is a pipeline that needs a search stage in front of it, not a
+        /// run that should fail.
+        /// </summary>
+        private async Task RunEmailVerificationStageAsync(
+            EmailSearchContext context,
+            List<string> stages,
+            Action<string, string, string, long> stage,
+            CancellationToken cancellationToken)
+        {
+            var candidate = context.Best;
+            var onFile = context.Request.Email?.Trim();
+
+            var subject = candidate?.Email
+                ?? (string.IsNullOrWhiteSpace(onFile) ? null : onFile);
+
+            var subjectFrom = candidate?.StageKey ?? "contact";
+
+            if (subject == null)
+            {
+                // Said in terms of the preset, because the preset is what has to
+                // change: a verifier with no finder in front of it, on a contact
+                // with no address, is a pipeline that cannot do anything, and
+                // the user is the only one who can fix it.
+                var detail = EmailEnrichmentStages.HasFinderBefore(
+                        stages, EmailEnrichmentStages.EmailVerification)
+                    ? "Nothing in front of this stage found an address and this contact has none on " +
+                      "file, so there was nothing to verify."
+                    : "Email verification needs an address: it runs first in this preset and this " +
+                      "contact has none on file. Move a search stage in front of it, or run it on " +
+                      "contacts that already have an address.";
+
+                stage("zerobounce", "error", detail, 0);
+
+                context.Diagnostics.ZeroBounce = new UnlockZeroBounceDiagnostics
+                {
+                    ApiKeyConfigured = _zeroBounceService.IsConfigured,
+                    RejectedBecause = detail
+                };
+
+                // Recorded on the result, not only in the trace. This is the
+                // one failing stage the user can actually fix, and the trace is
+                // admin-only — leaving it there would mean a run that could
+                // never do anything reported nothing but "no email found".
+                context.Verification = new UnlockVerificationDetails
+                {
+                    Checked = false,
+                    Verdict = "not_checked",
+                    Summary = detail
+                };
+
+                return;
+            }
+
+            if (!_zeroBounceService.IsConfigured)
+            {
+                stage("zerobounce", "skipped",
+                    "No ZeroBounce API key is configured, so " + subject + " was not verified.", 0);
+
+                context.Diagnostics.ZeroBounce = new UnlockZeroBounceDiagnostics
+                {
+                    ApiKeyConfigured = false,
+                    Address = subject,
+                    AddressFrom = subjectFrom,
+                    RejectedBecause = "No ZeroBounce:ApiKey is configured."
+                };
+
+                return;
+            }
+
+            var lookup = await _zeroBounceService.VerifyAsync(
+                subject, signupIp: null, cancellationToken: cancellationToken);
+
+            var verdict = lookup.Verdict switch
+            {
+                EmailVerificationVerdict.Deliverable => "deliverable",
+                EmailVerificationVerdict.Risky => "risky",
+                EmailVerificationVerdict.Undeliverable => "undeliverable",
+                EmailVerificationVerdict.Unknown => "unknown",
+                _ => "not_checked"
+            };
+
+            context.Diagnostics.ZeroBounce = new UnlockZeroBounceDiagnostics
+            {
+                ApiKeyConfigured = true,
+                Endpoint = lookup.Endpoint,
+                RequestUrl = lookup.RequestUrl,
+                HttpStatus = lookup.HttpStatus,
+                RawResponse = lookup.RawResponse,
+                Address = subject,
+                AddressFrom = subjectFrom,
+                Status = lookup.Status,
+                SubStatus = lookup.SubStatus,
+                Verdict = verdict,
+                Confidence = lookup.Confidence,
+                RejectedBecause = lookup.RejectedBecause
+            };
+
+            context.Verification = new UnlockVerificationDetails
+            {
+                Address = subject,
+                AddressFrom = subjectFrom,
+                Checked = lookup.Answered,
+                Verdict = verdict,
+                Status = lookup.Status,
+                SubStatus = lookup.SubStatus,
+                Confidence = lookup.Confidence,
+                FreeEmail = lookup.FreeEmail,
+                CatchAllDomain = lookup.CatchAllDomain,
+                MxFound = lookup.MxFound,
+                DidYouMean = lookup.DidYouMean,
+                Domain = lookup.Domain,
+                DomainAgeDays = lookup.DomainAgeDays,
+                SmtpProvider = lookup.SmtpProvider,
+                Summary = lookup.Explain()
+            };
+
+            // A verdict is a hit when the address is deliverable, a miss when it
+            // answered and the answer was anything else, and an error only when
+            // it could not answer at all. A bulk run counts its figures off
+            // these, so "we checked and it is bad" has to read as a check that
+            // happened.
+            var outcome =
+                !lookup.Answered
+                    ? (lookup.ApiKeyConfigured && lookup.HttpStatus is >= 200 and < 300 ? "miss" : "error")
+                : lookup.Verdict == EmailVerificationVerdict.Deliverable ? "hit"
+                : "miss";
+
+            stage("zerobounce", outcome,
+                subjectFrom == "contact"
+                    ? "Verified the address already on this contact. " + lookup.Explain()
+                    : "Verified the address the " +
+                      EmailEnrichmentStages.SentenceNameOf(candidate!.StageKey) +
+                      " stage found. " + lookup.Explain(),
+                lookup.ElapsedMs);
+
+            // The verdict is now the candidate's confidence. ZeroBounce has
+            // actually asked the mail server; the stage that found the address
+            // was reading a web page.
+            if (candidate != null && lookup.Confidence is { } score)
+            {
+                candidate.Confidence = score;
+                candidate.Verified = true;
+            }
         }
 
         public async Task<AiEmailSearchOutcome> FindEmailWithAiCoreAsync(
@@ -425,434 +1225,6 @@
                 finalPrompt,
                 results,
                 company);
-        }
-
-        /// <summary>
-        /// Mode 3, and mode 4 behind it.
-        ///
-        /// Runs the AI search first. When the model's best candidate falls below
-        /// the Hunter confidence threshold - or the model produced nothing at
-        /// all - Hunter.io is asked as well and whichever answer scores higher
-        /// is the one returned. A confident model answer never spends a Hunter
-        /// request.
-        ///
-        /// Fills in <paramref name="diagnostics"/> as it goes so an admin can
-        /// see the prompt, the model's raw reply, what Hunter said and which
-        /// answer won.
-        /// </summary>
-        private async Task<UnlockEmailResult> CompleteAiFallbackUnlockAsync(
-            ProspeoUnlockRequestDto request,
-            UnlockDiagnostics diagnostics,
-            string? rejectedEmail = null,
-            List<string>? stages = null,
-            Action<string>? onStageStart = null)
-        {
-            // Null means every stage, which is what the extension's callers
-            // have always passed by not passing anything.
-            var enabled = EmailEnrichmentStages.Normalize(stages);
-            bool Runs(string stage) => enabled.Contains(stage);
-
-            void Beginning(string stage)
-            {
-                try
-                {
-                    onStageStart?.Invoke(stage);
-                }
-                catch
-                {
-                    // Reporting is not worth a run.
-                }
-            }
-
-            var aiRequest = new FindEmailAiRequestDto
-            {
-                ClientId = request.ClientID,
-                FullName = request.Name,
-                JobTitle = request.JobTitle,
-                Company = request.CompanyName,
-                Location = request.Location,
-                ProfileUrl = request.LinkedInUrl,
-                CompanyUrl = request.CompanyUrl ?? request.Domain
-            };
-
-            var aiTimer = System.Diagnostics.Stopwatch.StartNew();
-
-            // Zero prevents the model service from deducting. Completion below
-            // atomically deducts once and writes UnlockedContacts only after a
-            // usable email has actually been returned.
-            //
-            // A preset that leaves the online stage out gets an empty outcome
-            // rather than a skipped call site: everything below reads this —
-            // the company details, the candidate list, what Hunter is told
-            // about the domain — and giving it nothing to read is what lets
-            // Hunter still run behind a stage that did not.
-            if (Runs(EmailEnrichmentStages.OnlineSources))
-                Beginning(EmailEnrichmentStages.OnlineSources);
-
-            var aiSearch = Runs(EmailEnrichmentStages.OnlineSources)
-                ? await FindEmailWithAiCoreAsync(aiRequest, 0)
-                : new AiEmailSearchOutcome(
-                    new PitchResult
-                    {
-                        IsSuccess = false,
-                        Content = "The preset does not include the online sources stage."
-                    },
-                    await _aiModelSettings.GetModelAsync(AiModelPurposes.FindEmail),
-                    "",
-                    new JArray(),
-                    null);
-
-            aiTimer.Stop();
-
-            // Contact data rather than a trace, so it rides on every result this
-            // method returns - including the failures. A search that found no
-            // address still learned who the person works for, and that is worth
-            // saving whether or not the email came back.
-            var companyDetails = aiSearch.Company == null
-                ? null
-                : new UnlockCompanyDetails
-                {
-                    Website = aiSearch.Company.Website,
-                    Industry = aiSearch.Company.Industry,
-                    Size = aiSearch.Company.Size
-                };
-
-            var ai = new UnlockAiDiagnostics
-            {
-                Provider = ProviderLabel(aiSearch.ModelName),
-                Model = aiSearch.ModelName ?? "",
-                Prompt = aiSearch.FinalPrompt ?? "",
-                Raw = aiSearch.SearchResult?.Content ?? "",
-                Results = ToJsonNode(aiSearch.Results),
-                // Its own instance, not the one returned below: that one can
-                // pick up a website from Hunter, and this section reports what
-                // the model itself said.
-                Company = aiSearch.Company == null ? null : new UnlockCompanyDetails
-                {
-                    Website = aiSearch.Company.Website,
-                    Industry = aiSearch.Company.Industry,
-                    Size = aiSearch.Company.Size
-                },
-                IsSuccess = aiSearch.SearchResult?.IsSuccess ?? false,
-                Usage = aiSearch.SearchResult == null ? null : new UnlockAiUsage
-                {
-                    PromptTokens = aiSearch.SearchResult.PromptTokens,
-                    CompletionTokens = aiSearch.SearchResult.CompletionTokens,
-                    SearchTokens = aiSearch.SearchResult.SearchTokens,
-                    TotalTokens = aiSearch.SearchResult.TotalTokens,
-                    CurrentCost = aiSearch.SearchResult.CurrentCost,
-                    CachedTokens = aiSearch.SearchResult.CachedTokens,
-                    WebSearchCalls = aiSearch.SearchResult.WebSearchCalls
-                }
-            };
-            diagnostics.Ai = ai;
-
-            void Stage(string name, string outcome, string detail, int elapsedMs) =>
-                diagnostics.Stages.Add(new UnlockStageDiagnostics
-                {
-                    Name = name,
-                    Outcome = outcome,
-                    Detail = detail,
-                    ElapsedMs = elapsedMs
-                });
-
-            string? aiEmail = null;
-            var aiConfidence = 0;
-
-            if (!aiSearch.SearchResult.IsSuccess)
-            {
-                // The model failing is no longer the end of the road: Hunter is
-                // still worth asking, so this records the failure and carries on.
-                ai.ChoiceReason = "The model call itself failed.";
-                Stage("ai", "error",
-                    "The " + ai.Provider + " call failed (" + ai.Model + ").",
-                    (int)aiTimer.ElapsedMilliseconds);
-            }
-            else
-            {
-                // On a forced refresh the cached address is the one the caller is
-                // telling us is wrong, so it sorts last - it is still kept,
-                // because a wrong-looking address beats returning nothing at all.
-                // After that a direct address beats a guessed pattern, then the
-                // model's own confidence decides, and ties keep the order the
-                // model returned.
-                var ranked = aiSearch.Results
-                    .OfType<JObject>()
-                    .Select((item, index) => new
-                    {
-                        Email = item["email"]?.Value<string>()?.Trim(),
-                        Type = item["type"]?.Value<string>() ?? "",
-                        Confidence = item["confidence"]?.Value<int>() ?? 0,
-                        Index = index
-                    })
-                    .Where(item => !string.IsNullOrWhiteSpace(item.Email) &&
-                        System.Net.Mail.MailAddress.TryCreate(item.Email, out _))
-                    .OrderBy(item => rejectedEmail != null &&
-                        string.Equals(item.Email, rejectedEmail, StringComparison.OrdinalIgnoreCase))
-                    .ThenByDescending(item =>
-                        string.Equals(item.Type, "direct", StringComparison.OrdinalIgnoreCase))
-                    .ThenByDescending(item => item.Confidence)
-                    .ThenBy(item => item.Index)
-                    .ToList();
-
-                var chosen = ranked.FirstOrDefault();
-
-                if (chosen == null || string.IsNullOrWhiteSpace(chosen.Email))
-                {
-                    ai.ChoiceReason = aiSearch.Results.Count == 0
-                        ? "The model returned no candidates."
-                        : "The model returned " + aiSearch.Results.Count +
-                            " candidate(s), none of them a valid address.";
-                    Stage("ai", "miss", ai.ChoiceReason, (int)aiTimer.ElapsedMilliseconds);
-                }
-                else
-                {
-                    aiEmail = chosen.Email;
-                    aiConfidence = chosen.Confidence;
-
-                    ai.ChosenEmail = aiEmail;
-                    ai.ChoiceReason = "Picked from " + ranked.Count +
-                        " valid candidate(s): type '" + chosen.Type +
-                        "', confidence " + aiConfidence + ".";
-                    Stage("ai", "hit", ai.ChoiceReason, (int)aiTimer.ElapsedMilliseconds);
-                }
-            }
-
-            // ------------------------------------------------------ mode 4: Hunter
-            var threshold = _hunterService.ConfidenceThreshold;
-            string? hunterEmail = null;
-            var hunterScore = 0;
-            UnlockHunterDiagnostics? hunterDiagnostics = null;
-
-            if (!Runs(EmailEnrichmentStages.HigherSources))
-            {
-                Stage("hunter", "skipped",
-                    "The preset does not include the higher sources stage.", 0);
-            }
-            else if (aiEmail != null && aiConfidence >= threshold)
-            {
-                Stage("hunter", "skipped",
-                    "The model was " + aiConfidence + "% confident, at or above the " +
-                    threshold + "% threshold, so Hunter was not called.",
-                    0);
-            }
-            else
-            {
-                Beginning(EmailEnrichmentStages.HigherSources);
-
-                var triggerReason = aiEmail == null
-                    ? "The AI stage produced no usable address."
-                    : "The model was only " + aiConfidence + "% confident, below the " +
-                      threshold + "% threshold.";
-
-                var lookup = await _hunterService.FindEmailAsync(new HunterLookupRequest
-                {
-                    FullName = request.Name,
-
-                    // The AI search is what actually researched this person, so
-                    // its website is the domain to trust. What the extension
-                    // scraped comes last: on a profile with no website on the
-                    // page it is the company's LinkedIn URL, and Hunter cannot
-                    // find anybody at linkedin.com.
-                    AiWebsite = aiSearch.Company?.Website,
-
-                    // A low-confidence guess is still usually right about the
-                    // employer, so its domain stands in when the model reported
-                    // no website.
-                    EmailHint = aiEmail,
-                    Domain = request.Domain,
-                    CompanyUrl = request.CompanyUrl,
-                    Company = request.CompanyName
-                });
-
-                hunterDiagnostics = new UnlockHunterDiagnostics
-                {
-                    ApiKeyConfigured = lookup.ApiKeyConfigured,
-                    Endpoint = lookup.Endpoint,
-                    RequestUrl = lookup.RequestUrl,
-                    HttpStatus = lookup.HttpStatus,
-                    RawResponse = lookup.RawResponse,
-                    TriggeredAtConfidence = aiConfidence,
-                    ConfidenceThreshold = threshold,
-                    TriggerReason = triggerReason,
-                    Email = lookup.Email,
-                    Score = lookup.Score,
-                    VerificationStatus = lookup.VerificationStatus,
-                    Domain = lookup.Domain,
-                    DomainSource = lookup.DomainSource,
-                    Position = lookup.Position,
-                    SourceCount = lookup.SourceCount,
-                    RejectedBecause = lookup.RejectedBecause
-                };
-                diagnostics.Hunter = hunterDiagnostics;
-
-                if (lookup.Found)
-                {
-                    hunterEmail = lookup.Email;
-                    hunterScore = lookup.Score;
-                }
-
-                // "skipped" is for the stage never reaching Hunter at all - no key,
-                // or nothing to search with. Once a request went out, an answer
-                // without an address is a miss and a bad response is an error.
-                // An address Hunter scores below the threshold is a miss too: it
-                // is kept for the trace but cannot be served on its own.
-                var outcome =
-                    lookup.Found && lookup.Score >= threshold ? "hit"
-                    : lookup.Found ? "miss"
-                    : !lookup.ApiKeyConfigured ? "skipped"
-                    : string.IsNullOrEmpty(lookup.RequestUrl) ? "skipped"
-                    : lookup.HttpStatus is >= 200 and < 300 ? "miss"
-                    : "error";
-
-                Stage("hunter", outcome,
-                    triggerReason + " " +
-                    (!lookup.Found
-                        ? lookup.RejectedBecause ?? "Hunter returned nothing usable."
-                        : lookup.Score >= threshold
-                            ? "Hunter returned " + hunterEmail + " with a score of " +
-                              hunterScore + "."
-                            : "Hunter returned " + hunterEmail + " but scored it " +
-                              hunterScore + "%, below the " + threshold +
-                              "% threshold, so it cannot be served on its own."),
-                    lookup.ElapsedMs);
-            }
-
-            // Hunter is asked about a domain, so a lookup that got that far knows
-            // the company website even when the model did not report one. Only
-            // ever fills a gap - what the model found is the better answer,
-            // because it is a homepage rather than a bare mail domain.
-            if (!string.IsNullOrWhiteSpace(hunterDiagnostics?.Domain) &&
-                string.IsNullOrWhiteSpace(companyDetails?.Website))
-            {
-                companyDetails ??= new UnlockCompanyDetails();
-                companyDetails.Website = hunterDiagnostics.Domain;
-            }
-
-            // Nothing found at all is reported as nothing, not as an empty shape
-            // the extension has to test three fields of.
-            if (companyDetails?.HasAny != true)
-                companyDetails = null;
-
-            UnlockEmailResult WithCompany(UnlockEmailResult result)
-            {
-                result.Company = companyDetails;
-                return result;
-            }
-
-            // Both carried on every answer this method produces, so the caller
-            // can say how sure the search was without knowing which stage won.
-            UnlockEmailResult WithConfidence(UnlockEmailResult result, int confidence)
-            {
-                result.Confidence = confidence;
-                result.ConfidenceThreshold = threshold;
-                return result;
-            }
-
-            // Hunter's score and the model's confidence are both 0-100 statements
-            // about the same address, so the higher one wins. A tie keeps the AI
-            // answer, which already survived the ranking above.
-            var preferHunter = hunterEmail != null &&
-                (aiEmail == null || hunterScore > aiConfidence);
-
-            // A forced refresh means the caller has called one address wrong.
-            // Whichever stage repeats it loses to a stage offering something else.
-            if (rejectedEmail != null && aiEmail != null && hunterEmail != null)
-            {
-                var aiRepeats = SameAddress(aiEmail, rejectedEmail);
-                var hunterRepeats = SameAddress(hunterEmail, rejectedEmail);
-
-                if (aiRepeats != hunterRepeats)
-                    preferHunter = aiRepeats;
-            }
-
-            var email = preferHunter ? hunterEmail : aiEmail;
-
-            if (hunterDiagnostics != null)
-            {
-                hunterDiagnostics.Preferred = preferHunter;
-                hunterDiagnostics.ComparisonReason =
-                    hunterEmail == null && aiEmail == null
-                        ? "Neither stage produced an address."
-                    : hunterEmail == null
-                        ? "Hunter had nothing to compare, so the model's answer stands."
-                    : aiEmail == null
-                        ? "The model had no candidate, so Hunter's answer is the only one."
-                    : preferHunter
-                        ? "Hunter scored " + hunterScore + " against the model's " +
-                          aiConfidence + ", so Hunter's address was used."
-                        : "The model's " + aiConfidence + " was not beaten by Hunter's " +
-                          hunterScore + ", so the model's address was used.";
-            }
-
-            // How sure the winning stage is of its own answer, on the 0-100 scale
-            // both stages use. Reported to the caller rather than acted on: an
-            // address the search is only half sure of is still worth showing, as
-            // long as the person deciding what to do with it is told as much.
-            // The threshold still decides whether Hunter is asked at all.
-            var chosenConfidence = preferHunter ? hunterScore : aiConfidence;
-
-            if (email != null && chosenConfidence < threshold)
-            {
-                Stage("confidence", "miss",
-                    "The best address found was " + email + " at " + chosenConfidence +
-                    "%, below the " + threshold + "% mark, so it is returned with its " +
-                    "confidence shown rather than presented as confirmed.",
-                    0);
-            }
-
-            // Nothing to return means every stage that ran came back empty.
-            // Hunter always runs when the AI stage does not clear the threshold.
-            if (string.IsNullOrWhiteSpace(email))
-            {
-                await ForgetRejectedCacheEntryAsync(request, rejectedEmail, diagnostics);
-
-                diagnostics.Mode = "none";
-                diagnostics.ModeReason =
-                    "Prospeo, the AI fallback and Hunter all came back empty.";
-
-                return WithCompany(UnlockEmailResult.Failed(
-                    request.ContactID,
-                    "No email address was found by Prospeo, the AI fallback or Hunter. No credit was deducted."));
-            }
-
-            var repeatedRejected = SameAddress(email, rejectedEmail);
-
-            if (repeatedRejected && !preferHunter)
-            {
-                ai.ChoiceReason += " This is the same address the cache held; the fresh lookup found nothing else.";
-            }
-
-            // Hunter winning makes this a mode 4 unlock, and the caller cannot
-            // know that - it only knows it handed control to the AI fallback.
-            if (preferHunter)
-            {
-                diagnostics.Mode = "hunter";
-                diagnostics.ModeReason =
-                    "The model was not confident enough, so Hunter was asked and its " +
-                    "address scored higher.";
-            }
-
-            var completed = await CompleteUnlockAsync(request, email);
-
-            if (!completed)
-            {
-                return WithConfidence(WithCompany(UnlockEmailResult.NoCredit(
-                    request.ContactID,
-                    "Email was found, but unlock could not complete because credit was unavailable.")),
-                    chosenConfidence);
-            }
-
-            var foundBy = preferHunter ? "Hunter" : "AI fallback";
-
-            return WithConfidence(WithCompany(UnlockEmailResult.Succeeded(
-                request.ContactID,
-                email,
-                repeatedRejected
-                    ? "The fresh lookup returned the same address that was cached, and one credit was deducted."
-                    : "Email found by " + foundBy + ", unlock history saved and one credit deducted.",
-                preferHunter ? "hunter" : "ai")),
-                chosenConfidence);
         }
 
         /// <summary>

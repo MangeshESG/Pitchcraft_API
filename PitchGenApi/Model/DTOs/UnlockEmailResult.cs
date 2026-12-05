@@ -95,6 +95,22 @@
         /// </summary>
         public int? ConfidenceThreshold { get; set; }
 
+        /// <summary>
+        /// What the verification stage made of the address, when the pipeline
+        /// included it and had something to verify.
+        ///
+        /// Goes to every caller rather than riding in the admin trace: it is a
+        /// statement about the contact's address, which is exactly what the
+        /// caller asked for, and it carries no key and no prompt. Null when the
+        /// preset left the stage out, when ZeroBounce is not configured, or
+        /// when there was no address to put in front of it.
+        ///
+        /// It never suppresses <see cref="Email"/>. A verdict of undeliverable
+        /// lowers the confidence and says why; the address the search paid to
+        /// find is still returned, and what to do about it is the user's call.
+        /// </summary>
+        public UnlockVerificationDetails? Verification { get; set; }
+
         public static UnlockEmailResult Succeeded(
             string? contactId,
             string email,
@@ -126,6 +142,74 @@
         /// <summary>A failure caused by the credit balance, not by the search.</summary>
         public static UnlockEmailResult NoCredit(string? contactId, string status) =>
             new() { ContactID = contactId, Success = false, Status = status, CreditUnavailable = true };
+    }
+
+    /// <summary>
+    /// The verification stage's reading of the address: ZeroBounce's verdict,
+    /// reduced to what a caller acts on, plus the verbatim status behind it.
+    ///
+    /// Deliberately not the whole <see cref="ZeroBounceLookupResult"/>: that
+    /// one carries the raw response body and the request URL, which belong in
+    /// the admin trace. This is the part that is safe to hand anybody.
+    /// </summary>
+    public sealed class UnlockVerificationDetails
+    {
+        /// <summary>The address that was verified, which may not be the one on the contact.</summary>
+        public string? Address { get; set; }
+
+        /// <summary>
+        /// Where that address came from: a stage key from
+        /// <see cref="Model.EmailEnrichmentStages"/> when a search found it, or
+        /// "contact" when nothing did and the address already on the record was
+        /// verified instead.
+        ///
+        /// The caller needs this to know what it has been told. "We found an
+        /// address and it is undeliverable" and "we found nothing, and the one
+        /// you already had is undeliverable" are both useful and are not the
+        /// same thing.
+        /// </summary>
+        public string? AddressFrom { get; set; }
+
+        /// <summary>Whether a verdict was actually reached.</summary>
+        public bool Checked { get; set; }
+
+        /// <summary>"deliverable", "risky", "undeliverable", "unknown" or "not_checked".</summary>
+        public string Verdict { get; set; } = "not_checked";
+
+        /// <summary>ZeroBounce's own status, verbatim.</summary>
+        public string? Status { get; set; }
+
+        /// <summary>ZeroBounce's own sub-status, verbatim. Often absent.</summary>
+        public string? SubStatus { get; set; }
+
+        /// <summary>The verdict on the 0-100 scale, or null when there is no verdict.</summary>
+        public int? Confidence { get; set; }
+
+        public bool? FreeEmail { get; set; }
+
+        /// <summary>The domain accepts mail for any recipient, so a valid-looking address proves little.</summary>
+        public bool? CatchAllDomain { get; set; }
+
+        public bool? MxFound { get; set; }
+
+        /// <summary>A suggested correction for a misspelt domain, when ZeroBounce has one.</summary>
+        public string? DidYouMean { get; set; }
+
+        public string? Domain { get; set; }
+
+        public string? DomainAgeDays { get; set; }
+
+        public string? SmtpProvider { get; set; }
+
+        /// <summary>The verdict in a sentence, for a comment field or a run log.</summary>
+        public string Summary { get; set; } = "";
+
+        /// <summary>
+        /// True when the address should not be sent to: ZeroBounce called it
+        /// invalid or a spam trap. Acted on nowhere — it is reported so the
+        /// user can act on it, which is the whole point of the stage.
+        /// </summary>
+        public bool IsUndeliverable => Verdict == "undeliverable";
     }
 
     /// <summary>

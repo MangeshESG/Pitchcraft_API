@@ -4,14 +4,18 @@
     using PitchGenApi.Services;
 
     /// <summary>
-    /// The four-stage email unlock, shared by the browser extension and the
-    /// Audience Assurance email check. See <see cref="EmailUnlockService"/>.
+    /// The email unlock, shared by the browser extension and the Audience
+    /// Assurance email check. See <see cref="EmailUnlockService"/>.
     /// </summary>
     public interface IEmailUnlockService
     {
         /// <summary>
-        /// Runs cache, Prospeo, AI search and Hunter in that order, stopping at
-        /// the first stage that produces an address.
+        /// Runs the stages the request asked for, in the order it asked for
+        /// them, stopping once one produces an address it is confident in.
+        ///
+        /// A request that names no stages runs every stage in its default
+        /// order — cache, Prospeo, the AI search, Hunter, then verification —
+        /// which is what the extension gets by never naming any.
         /// </summary>
         /// <param name="isAdmin">
         /// Whether the caller may see the trace. It carries the raw prompt and
