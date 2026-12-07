@@ -72,7 +72,9 @@ namespace PitchGenApi.Controllers
             }
 
             // The only thing the HTTP layer still decides. Everything after it
-            // is the same four stages the validation run goes through.
+            // is the same pipeline the validation run goes through. The
+            // extension sends no stage list, so it gets every stage in its
+            // default order, which is what it has always run.
             var isAdmin = await CallerIsAdminAsync(request.ClientID);
 
             return Ok(await _emailUnlock.UnlockAsync(request, isAdmin, cancellationToken));

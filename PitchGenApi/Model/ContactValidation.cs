@@ -165,6 +165,23 @@ namespace PitchGenApi.Model
         [Column("data_enhancement_suggestions")]
         public string? DataEnhancementSuggestionsJson { get; set; }
 
+        /// <summary>
+        /// Whether the run that produced those suggestions was told to keep a
+        /// copy of whatever it replaces.
+        ///
+        /// Stamped here by the worker rather than looked up from the job at
+        /// accept time, because the suggestions on this row are the only thing
+        /// the accept endpoint is given: finding "the job that produced these"
+        /// afterwards would mean guessing from timestamps, and would get the
+        /// wrong answer for a contact that was in two runs.
+        ///
+        /// Null means a run from before this shipped, which is read as true -
+        /// the safe direction, since the cost of an unwanted copy is a hidden
+        /// column and the cost of a missing one is the value itself.
+        /// </summary>
+        [Column("data_enhancement_preserve_originals")]
+        public bool? DataEnhancementPreserveOriginals { get; set; }
+
         // ---------------- Shared ----------------
 
         /// <summary>

@@ -151,6 +151,7 @@
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly HttpClient _httpClient;
         private readonly IConfiguration _configuration;
+        private readonly ValidationRunRegistry _runRegistry;
         private readonly ILogger<ContactValidationService> _logger;
         private readonly string _openAiApiKey;
 
@@ -164,6 +165,7 @@
             HttpClient httpClient,
             IConfiguration configuration,
             IOptions<OpenAISettings> openAiOptions,
+            ValidationRunRegistry runRegistry,
             ILogger<ContactValidationService> logger)
         {
             _context = context;
@@ -174,6 +176,7 @@
             _scopeFactory = scopeFactory;
             _httpClient = httpClient;
             _configuration = configuration;
+            _runRegistry = runRegistry;
             _logger = logger;
             _openAiApiKey = openAiOptions.Value.ApiKey;
         }
@@ -332,18 +335,26 @@
                     // Fall back to the client's default brief, so a run started
                     // from a context with no picker still has something to score
                     // against rather than failing at the model.
+                    // The account's own default wins over the shared one,
+                    // which stands in only for an account that has not chosen
+                    // a default of its own.
                     briefId = await _context.contact_fit_briefs
                         .Where(b => b.ClientId == request.ClientId && b.IsDefault)
                         .Select(b => (int?)b.Id)
-                        .FirstOrDefaultAsync();
+                        .FirstOrDefaultAsync()
+                        ?? await _context.contact_fit_briefs
+                            .Where(b => b.IsSystem && b.IsDefault)
+                            .Select(b => (int?)b.Id)
+                            .FirstOrDefaultAsync();
                 }
 
                 if (briefId is null)
                     throw new InvalidOperationException(
-                        "Target Audience Match needs a targeting brief. Pick one, or save a default in Settings > Verification.");
+                        "Target Audience Match needs a targeting brief. Pick one under Manage briefs in the Validate panel, or save a default there.");
 
                 var briefExists = await _context.contact_fit_briefs
-                    .AnyAsync(b => b.Id == briefId && b.ClientId == request.ClientId);
+                    .AnyAsync(b => b.Id == briefId &&
+                                   (b.ClientId == request.ClientId || b.IsSystem));
 
                 if (!briefExists)
                     throw new InvalidOperationException("That brief no longer exists.");
@@ -439,7 +450,23 @@
                 CheckType = checkType,
                 BriefId = briefId,
                 TargetFieldsJson = targetFieldsJson,
+
+                // Copied onto the run, not looked up from the preset later:
+                // editing a preset must not change what a run already going is
+                // doing, and the log has to say what a past run actually ran.
+                // Left null for every other check, which has no stages.
+                StagesJson = checkType == ValidationCheckTypes.EmailVerification
+                    ? System.Text.Json.JsonSerializer.Serialize(
+                        EmailEnrichmentStages.Normalize(request.Stages))
+                    : null,
+
                 Instructions = instructions,
+                // Only the enhancement check writes to columns the user picked,
+                // so it is the only one with anything to preserve. Recorded as
+                // true for the others so the column never reads as "this run
+                // chose to discard originals" about a run that had none.
+                PreserveOriginals =
+                    !ValidationCheckTypes.RequiresFields(checkType) || request.PreserveOriginals,
                 ModelName = modelName,
                 Provider = ProviderFor(checkType, modelName),
                 Status = ValidationJobStatuses.Queued,
@@ -568,7 +595,8 @@
             var cutoff = DateTime.UtcNow - StaleAfter;
 
             var stale = await _context.contact_validation_jobs
-                .Where(j => j.Status == ValidationJobStatuses.Running &&
+                .Where(j => (j.Status == ValidationJobStatuses.Running ||
+                             j.Status == ValidationJobStatuses.Cancelling) &&
                             (j.HeartbeatAt ?? j.StartedAt ?? j.CreatedAt) < cutoff)
                 .ToListAsync(cancellationToken);
 
@@ -577,6 +605,21 @@
 
             foreach (var job in stale)
             {
+                // A stop that the process died before honouring. Requeueing it
+                // would restart a run somebody asked to end, so it is closed
+                // instead — the stop stands, and the refund is the same one any
+                // other ending gets.
+                if (job.Status == ValidationJobStatuses.Cancelling)
+                {
+                    await FinishAsCancelledAsync(job, job.ElapsedMs);
+
+                    _logger.LogWarning(
+                        "Validation job {JobId} was stopped but went stale before it ended; closing it.",
+                        job.Id);
+
+                    continue;
+                }
+
                 if (job.Attempts >= MaxAttempts)
                 {
                     job.Status = ValidationJobStatuses.Failed;
@@ -619,7 +662,25 @@
             if (job == null)
                 return;
 
+            // A stop that arrived while this was still queued: never started,
+            // so there is nothing to cancel and nothing to keep.
+            if (job.Status == ValidationJobStatuses.Cancelling ||
+                job.Status == ValidationJobStatuses.Cancelled)
+            {
+                await FinishAsCancelledAsync(job, 0);
+                return;
+            }
+
             var timer = Stopwatch.StartNew();
+
+            // The run's own stop switch, linked to the host's so a shutdown
+            // still stops it. Registered for the length of the run and removed
+            // however it ends, so the stop endpoint can reach this run and
+            // only this run.
+            using var stopSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var registration = _runRegistry.Register(jobId, stopSource);
+
+            cancellationToken = stopSource.Token;
 
             try
             {
@@ -677,13 +738,38 @@
             }
             catch (Exception ex)
             {
-                // A run that dies mid-way keeps whatever it wrote; the job
-                // records why the rest is missing rather than vanishing. The
-                // contacts it did get through still count, which is what the
-                // refund below is computed from.
-                job.Status = ValidationJobStatuses.Failed;
-                job.ErrorMessage = ex.Message;
-                _logger.LogError(ex, "Validation job {JobId} failed.", jobId);
+                // A stop and a shutdown both arrive as a cancellation, and they
+                // are not the same thing: one is a decision, the other is the
+                // process going away under a run that should be picked up
+                // again. The row says which — only a stop writes "cancelling"
+                // to it — so it is read rather than guessed.
+                var stopped = ex is OperationCanceledException &&
+                              await StopWasRequestedAsync(jobId);
+
+                if (stopped)
+                {
+                    job.ProcessedCount = await _context.contact_validation_job_items
+                        .CountAsync(i => i.JobId == jobId &&
+                                         i.Status == ValidationItemStatuses.Completed,
+                                    CancellationToken.None);
+
+                    job.Status = ValidationJobStatuses.Cancelled;
+                    job.ErrorMessage = null;
+
+                    _logger.LogInformation(
+                        "Validation job {JobId} stopped after {Processed} contact(s).",
+                        jobId, job.ProcessedCount);
+                }
+                else
+                {
+                    // A run that dies mid-way keeps whatever it wrote; the job
+                    // records why the rest is missing rather than vanishing. The
+                    // contacts it did get through still count, which is what the
+                    // refund below is computed from.
+                    job.Status = ValidationJobStatuses.Failed;
+                    job.ErrorMessage = ex.Message;
+                    _logger.LogError(ex, "Validation job {JobId} failed.", jobId);
+                }
             }
             finally
             {
@@ -710,6 +796,97 @@
                     _logger.LogError(ex, "Could not save the final state of validation job {JobId}.", jobId);
                 }
             }
+        }
+
+        /// <summary>
+        /// Whether a stop has been asked for, read from the row rather than
+        /// from the tracked copy: the stop endpoint writes it from a different
+        /// context, so the instance this run holds still says "running".
+        /// </summary>
+        private async Task<bool> StopWasRequestedAsync(int jobId)
+        {
+            var status = await _context.contact_validation_jobs
+                .AsNoTracking()
+                .Where(j => j.Id == jobId)
+                .Select(j => j.Status)
+                .FirstOrDefaultAsync(CancellationToken.None);
+
+            return status == ValidationJobStatuses.Cancelling ||
+                   status == ValidationJobStatuses.Cancelled;
+        }
+
+        /// <summary>
+        /// Closes a run that was stopped before it processed anything, and
+        /// gives back everything reserved for it. Used for a stop that lands
+        /// while the run is still queued, where there is no running pipeline to
+        /// cancel and so no finally block to settle it.
+        /// </summary>
+        private async Task FinishAsCancelledAsync(ContactValidationJob job, int elapsedMs)
+        {
+            job.Status = ValidationJobStatuses.Cancelled;
+            job.ErrorMessage = null;
+            job.ElapsedMs = elapsedMs;
+            job.CompletedAt = DateTime.UtcNow;
+            job.HeartbeatAt = DateTime.UtcNow;
+
+            await RefundUnearnedCreditsAsync(job, CancellationToken.None);
+            await _context.SaveChangesAsync(CancellationToken.None);
+        }
+
+        /// <summary>
+        /// Asks a run to stop, and settles it if it had not started.
+        ///
+        /// The row is marked first and the running pipeline cancelled second,
+        /// so a run that is happening on another instance — or that this
+        /// process is about to claim — still stops when it reads the row. What
+        /// was scored before the stop is kept; the rest is refunded.
+        /// </summary>
+        public async Task<(bool Stopped, string Message)> RequestStopAsync(
+            int jobId,
+            int clientId,
+            CancellationToken cancellationToken = default)
+        {
+            var job = await _context.contact_validation_jobs
+                .FirstOrDefaultAsync(j => j.Id == jobId && j.ClientId == clientId, cancellationToken);
+
+            if (job == null)
+                return (false, "No such validation run.");
+
+            if (job.Status == ValidationJobStatuses.Completed ||
+                job.Status == ValidationJobStatuses.Partial ||
+                job.Status == ValidationJobStatuses.Failed ||
+                job.Status == ValidationJobStatuses.Cancelled)
+            {
+                return (false, "That run has already finished.");
+            }
+
+            // Already asked for. Cancelling again is harmless, but saying so
+            // beats a second confirmation that looks like the first did nothing.
+            if (job.Status == ValidationJobStatuses.Cancelling)
+            {
+                _runRegistry.TryCancel(jobId);
+                return (true, "Already stopping.");
+            }
+
+            var neverStarted = job.Status == ValidationJobStatuses.Queued;
+
+            if (neverStarted)
+            {
+                // Nothing has run, so there is nothing to wait for: close it
+                // here rather than leaving a queued row for a worker to pick up
+                // and immediately put down again.
+                await FinishAsCancelledAsync(job, 0);
+                _runRegistry.TryCancel(jobId);
+
+                return (true, "The run was stopped before it started. Credits were refunded.");
+            }
+
+            job.Status = ValidationJobStatuses.Cancelling;
+            await _context.SaveChangesAsync(cancellationToken);
+
+            _runRegistry.TryCancel(jobId);
+
+            return (true, "Stopping. Contacts already scored are kept.");
         }
 
         /// <summary>
@@ -2548,6 +2725,11 @@
                         // null.
                         row.DataEnhancementComments = result.DataEnhancementComments ?? "";
                         row.DataEnhancementCheckedAt = now;
+                        // Stamped with the suggestions it governs. A re-run
+                        // replaces both together, so the flag can never end up
+                        // describing a different run's corrections than the
+                        // ones sitting in the column beside it.
+                        row.DataEnhancementPreserveOriginals = job.PreserveOriginals;
                         break;
                 }
 
@@ -2744,6 +2926,13 @@
             var itemsByContact = items.ToDictionary(i => i.ContactId);
             var contactIds = contacts.Select(c => c.id).ToList();
 
+            // Which stage each in-flight contact is sitting in, keyed by
+            // contact. Written by the lookup threads as stages begin and read
+            // by the consumer when it saves, which is why it is concurrent:
+            // the two never touch the job row at the same time, but they do
+            // touch this.
+            var atStage = new System.Collections.Concurrent.ConcurrentDictionary<int, string>();
+
             // Loaded once: a discovered address is only written back if no other
             // contact of this client already holds it, and that check needs the
             // client's own contacts rather than every contact in the table.
@@ -2786,11 +2975,17 @@
 
                             try
                             {
-                                var outcome = await LookUpOneAddressAsync(job, contact, token);
+                                var outcome = await LookUpOneAddressAsync(
+                                    job, contact, atStage, token);
+
                                 await channel.Writer.WriteAsync(outcome, CancellationToken.None);
                             }
                             finally
                             {
+                                // Off the board whatever happened. A contact
+                                // left behind here would show as forever in
+                                // progress on a run that had finished.
+                                atStage.TryRemove(contact.id, out _);
                                 LookupGate.Release();
                             }
                         });
@@ -2839,6 +3034,7 @@
 
                     job.ProcessedCount = items.Count(i => i.Status == ValidationItemStatuses.Completed);
                     job.HeartbeatAt = DateTime.UtcNow;
+                    RecordInFlight(job, atStage);
                     await _context.SaveChangesAsync(cancellationToken);
                 }
             }
@@ -2849,15 +3045,54 @@
             }
 
             await producer;
+
+            // The run is over, so nothing is in progress. Without this the
+            // last figures written would stand as a permanent "3 in progress"
+            // on a finished run.
+            atStage.Clear();
+            RecordInFlight(job, atStage);
         }
 
         /// <summary>
-        /// One contact through the four-stage unlock, with a single retry.
+        /// Copies the live picture of where contacts are onto the job, so the
+        /// panel — which reads the row, not this process's memory — can show a
+        /// busy run as busy.
+        /// </summary>
+        private static void RecordInFlight(
+            ContactValidationJob job,
+            System.Collections.Concurrent.ConcurrentDictionary<int, string> atStage)
+        {
+            var progress = ReadEmailProgress(job);
+
+            // A snapshot: the lookup threads keep writing while this is read,
+            // and a figure that is one contact stale is fine for a panel that
+            // refreshes every couple of seconds.
+            var byStage = atStage.ToArray()
+                .GroupBy(entry => entry.Value)
+                .ToDictionary(group => group.Key, group => group.Count());
+
+            progress.InProgress = byStage.Values.Sum();
+
+            // Every stage is reset, not only the ones currently occupied —
+            // otherwise a stage that emptied would keep its last count. Read
+            // off the job rather than off the registry, because a preset
+            // decides which stages this run has and in what order.
+            foreach (var stage in job.Stages)
+            {
+                if (byStage.ContainsKey(stage) || progress.Stages.Any(s => s.Stage == stage))
+                    progress.For(stage).InProgress = byStage.TryGetValue(stage, out var n) ? n : 0;
+            }
+
+            WriteEmailProgress(job, progress);
+        }
+
+        /// <summary>
+        /// One contact through the unlock pipeline, with a single retry.
         ///
-        /// This is the extension's own chain - the 30-day cache, then Prospeo,
-        /// then an AI web search, then Hunter - run over a list instead of over
-        /// one profile. It is the same service the extension calls, so the two
-        /// can no longer drift apart.
+        /// This is the extension's own chain run over a list instead of over
+        /// one profile: it is the same service the extension calls, so the two
+        /// can no longer drift apart. Which stages it runs, and in what order,
+        /// comes off the job - the preset the run was started with.
         ///
         /// "No address found" is an answer, not a failure, and is never
         /// retried: every stage has already been asked and the second pass
@@ -2867,6 +3102,7 @@
         private async Task<EmailOutcome> LookUpOneAddressAsync(
             ContactValidationJob job,
             Contact contact,
+            System.Collections.Concurrent.ConcurrentDictionary<int, string> atStage,
             CancellationToken cancellationToken)
         {
             // Its own scope, for the same reason the model batches take one:
@@ -2886,7 +3122,18 @@
                 JobTitle = contact.job_title,
                 CompanyName = contact.company_name,
                 Location = contact.country_or_address,
-                CompanyUrl = contact.website
+                CompanyUrl = contact.website,
+
+                // Only the verification stage reads this, and only when no
+                // stage in front of it found anything: with the pipeline
+                // reorderable a preset can put verification first, and then the
+                // address on the record is the only one there is to check.
+                Email = contact.email,
+
+                // What the preset chose, in the order it chose. A run queued
+                // before presets existed has none saved and gets every stage in
+                // its default order, which is what it ran.
+                Stages = job.Stages
             };
 
             string? failure = null;
@@ -2901,7 +3148,11 @@
                     // isAdmin false: the trace carries the raw prompt and the
                     // raw model reply, and a bulk run has nobody to show it to.
                     var unlock = await unlockService.UnlockAsync(
-                        request, isAdmin: false, lookupTimeout.Token);
+                        request, isAdmin: false, lookupTimeout.Token,
+                        // Each stage says when it starts, so the panel can show
+                        // where the contacts currently are rather than only how
+                        // many have finished.
+                        onStageStart: stage => atStage[contact.id] = stage);
 
                     return new EmailOutcome { Contact = contact, Unlock = unlock };
                 }
@@ -3012,6 +3263,23 @@
 
             var comments = unlock.Status;
 
+            // ZeroBounce suggests a correction for a misspelt domain, and it is
+            // the most actionable thing this check ever produces. Appended to
+            // the comment rather than written to the contact: a suggestion is
+            // the user's to accept, and nothing here writes a guess over an
+            // address they gave us.
+            //
+            // Only for an address this run is actually reporting — the one it
+            // found, or the one on file when it found none. A verdict about a
+            // candidate some later stage beat is in the admin trace and has no
+            // business in the contact's comments.
+            if (unlock.Verification is { Checked: true, DidYouMean: { Length: > 0 } didYouMean } &&
+                (SameAddressAsSuggested(unlock.Verification.Address, unlock.Email) ||
+                 SameAddressAsSuggested(unlock.Verification.Address, contact.email)))
+            {
+                comments += " Did you mean " + didYouMean + "?";
+            }
+
             // A contact with no address on file gets the discovered one written
             // back. Finding an address and leaving it in a comment where nothing
             // can send to it would waste the lookup, which is the expensive part
@@ -3027,12 +3295,41 @@
                     : comments + " " + reason;
             }
 
+            // What the verification stage made of the address, when the
+            // preset ran it and it reached a verdict.
+            var verdict = unlock.Verification is { Checked: true } reached
+                ? reached
+                : null;
+
+            // A verification that ran on the address already on the record,
+            // because no stage in this preset found a new one. There is nothing
+            // to write back and no credit was spent, but the run did learn
+            // something about the contact and recording it as a flat
+            // "not_found" at 10% would throw that away.
+            var verifiedOnFile = verdict is { AddressFrom: "contact" };
+
             // The cache and Prospeo do not score themselves - they either
             // verified the address or they did not - so a null confidence from
-            // those stages means verified, not unknown.
-            row.EmailValidityConfidence = found ? unlock.Confidence ?? 98 : 10;
-            row.EmailValidityStatus = found ? "found" : "not_found";
-            row.EmailValiditySource = string.IsNullOrWhiteSpace(unlock.Source) ? "none" : unlock.Source;
+            // those stages means verified, not unknown. A verdict from the
+            // verification stage has already been folded into the confidence
+            // the unlock reports, so this needs no special case for the found
+            // path; the on-file path has no unlock confidence of its own and
+            // takes the verdict's.
+            row.EmailValidityConfidence =
+                found ? unlock.Confidence ?? 98
+                : verifiedOnFile ? verdict!.Confidence ?? 10
+                : 10;
+
+            row.EmailValidityStatus =
+                found ? "found"
+                : verifiedOnFile ? "verified_on_file"
+                : "not_found";
+
+            row.EmailValiditySource =
+                !string.IsNullOrWhiteSpace(unlock.Source) ? unlock.Source
+                : verifiedOnFile ? "zerobounce"
+                : "none";
+
             row.EmailValidityComments = comments;
             row.SetSuggestionsJson(
                 ValidationCheckTypes.EmailVerification,
@@ -3042,8 +3339,111 @@
                 row.ManualScoresJson, ValidationCheckTypes.EmailVerification);
             row.UpdatedAt = now;
 
+            RecordEmailProgress(job, contact, unlock, found);
+
             item.Status = ValidationItemStatuses.Completed;
             item.Error = null;
+        }
+
+        /// <summary>
+        /// Folds one finished lookup into the run's stage pipeline and its four
+        /// outcome counts.
+        ///
+        /// Read from the stage trail the lookup carries rather than inferred
+        /// from the answer: "Prospeo was asked and had nothing" and "Prospeo
+        /// was never asked" produce the same address and mean opposite things
+        /// about where the run is spending its money.
+        /// </summary>
+        private static void RecordEmailProgress(
+            ContactValidationJob job,
+            Contact contact,
+            UnlockEmailResult unlock,
+            bool found)
+        {
+            var progress = ReadEmailProgress(job);
+
+            foreach (var step in unlock.StageTrail)
+            {
+                // "credit" is not a source, it is the run running out of
+                // money, and "confidence" is a remark about the winner. Neither
+                // is a stage, so neither matches and neither is counted.
+                var key = EmailEnrichmentStages.FindByTraceName(step.Name)?.Key;
+
+                if (key == null || step.Outcome == "skipped")
+                    continue;
+
+                var stage = progress.For(key);
+                stage.Checked += 1;
+
+                // For a finder, "hit" is an address found and anything else is
+                // a contact handed to the stage behind it. For the verifier the
+                // same two columns read as "deliverable" and "not
+                // deliverable" — it was asked about a contact either way, and
+                // it never hands anybody on. The panel labels them from the
+                // stage's kind; here they are just the two counters.
+                if (step.Outcome == "hit")
+                    stage.Found += 1;
+                else
+                    stage.PassedOn += 1;
+            }
+
+            if (!found)
+            {
+                progress.NotFound += 1;
+            }
+            else if (string.IsNullOrWhiteSpace(contact.email))
+            {
+                progress.NewEmails += 1;
+            }
+            else if (string.Equals(contact.email.Trim(), unlock.Email.Trim(),
+                                   StringComparison.OrdinalIgnoreCase))
+            {
+                progress.ConfirmedEmails += 1;
+            }
+            else
+            {
+                progress.UpdatedEmails += 1;
+            }
+
+            WriteEmailProgress(job, progress);
+        }
+
+        /// <summary>
+        /// The run's progress so far. A row that cannot be read starts again
+        /// from nothing rather than stopping the run: these are figures on a
+        /// panel, and losing them is not worth failing a paid run over.
+        /// </summary>
+        private static EmailRunProgress ReadEmailProgress(ContactValidationJob job)
+        {
+            if (string.IsNullOrWhiteSpace(job.StageProgressJson))
+                return new EmailRunProgress();
+
+            try
+            {
+                return System.Text.Json.JsonSerializer
+                    .Deserialize<EmailRunProgress>(job.StageProgressJson) ?? new EmailRunProgress();
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                return new EmailRunProgress();
+            }
+        }
+
+        private static void WriteEmailProgress(ContactValidationJob job, EmailRunProgress progress)
+        {
+            // In this run's order, so the panel can lay the pipeline out
+            // without knowing which stage comes after which. The run's order,
+            // not the registry's: a preset that puts Hunter first means the
+            // pipeline should be drawn with Hunter first.
+            var order = job.Stages;
+
+            progress.Stages = progress.Stages
+                .OrderBy(s => EmailEnrichmentStages.NumberIn(order, s.Stage) is var n && n > 0
+                    ? n
+                    : int.MaxValue)
+                .ToList();
+
+            job.StageProgressJson = System.Text.Json.JsonSerializer.Serialize(progress);
         }
 
         /// <summary>One finished unlock on its way back to the run's thread.</summary>
@@ -3069,6 +3469,17 @@
         /// Nothing is offered when the addresses match, when the search found
         /// nothing, or when the field was empty and has just been filled in.
         /// </remarks>
+        /// <summary>
+        /// Whether a verdict was actually about the address being suggested.
+        /// With the stages reorderable, verification can have run on a
+        /// candidate an even later stage then beat, and quoting that verdict
+        /// against the winning address would be a lie.
+        /// </summary>
+        private static bool SameAddressAsSuggested(string? verified, string? suggested) =>
+            !string.IsNullOrWhiteSpace(verified) &&
+            !string.IsNullOrWhiteSpace(suggested) &&
+            string.Equals(verified.Trim(), suggested.Trim(), StringComparison.OrdinalIgnoreCase);
+
         private static string? BuildEmailSuggestion(Contact contact, UnlockEmailResult unlock)
         {
             var stored = contact.email?.Trim();
@@ -3080,21 +3491,32 @@
             if (string.Equals(stored, found, StringComparison.OrdinalIgnoreCase))
                 return null;
 
-            // Which of the four stages actually answered. Worth naming: an
-            // address the cache has held for a month and one a model proposed
-            // this minute deserve different amounts of trust from whoever is
+            // Which stage actually answered. Worth naming: an address found
+            // in primary sources and one proposed by an online search this
+            // minute deserve different amounts of trust from whoever is
             // deciding whether to accept the correction.
-            var source = unlock.Source switch
-            {
-                "cache" => "A previous unlock of this profile",
-                "prospeo" => "Prospeo",
-                "hunter" => "Hunter",
-                "ai" => "An AI web search",
-                _ => "The email search"
-            };
+            //
+            // Named by the stage, not by the supplier standing behind it. The
+            // person reading this is deciding whether to overwrite an address
+            // in their own database, and "Hunter" is not a fact about their
+            // data.
+            var foundBy = EmailEnrichmentStages.FindByTraceName(unlock.Source);
+
+            var source = foundBy == null
+                ? "The email search"
+                : "The " + foundBy.SentenceName + " stage";
 
             var confidence = unlock.Confidence is int score
                 ? $" It is {score}% confident."
+                : "";
+
+            // The verification stage's verdict on the address being offered.
+            // The single most useful sentence on a suggestion: "accept this
+            // correction" and "accept this correction, and it is deliverable"
+            // are not the same offer.
+            var verified = unlock.Verification is { Checked: true } verdict &&
+                           SameAddressAsSuggested(verdict.Address, found)
+                ? " " + verdict.Summary
                 : "";
 
             return ValidationSuggestionJson.Serialize(new[]
@@ -3106,7 +3528,7 @@
                     Current = stored,
                     Suggested = found,
                     Reason = $"{source} returned this address for this person " +
-                             $"instead of the one on file.{confidence}",
+                             $"instead of the one on file.{confidence}{verified}",
                     Status = ValidationSuggestionStatuses.Pending
                 }
             });
@@ -3186,7 +3608,73 @@
             ErrorMessage = job.ErrorMessage,
             CreatedAt = job.CreatedAt,
             StartedAt = job.StartedAt,
-            CompletedAt = job.CompletedAt
+            CompletedAt = job.CompletedAt,
+
+            // Only an email run has these. Reading them for the others would
+            // report all four stages on a check that has none, because an
+            // absent stage list means "all" everywhere else.
+            Stages = job.CheckType == ValidationCheckTypes.EmailVerification
+                ? job.Stages
+                : new List<string>(),
+
+            StageProgress = EmailProgressDtos(job),
+
+            NewEmailCount = ReadEmailProgress(job).NewEmails,
+            UpdatedEmailCount = ReadEmailProgress(job).UpdatedEmails,
+            ConfirmedEmailCount = ReadEmailProgress(job).ConfirmedEmails,
+            NotFoundCount = ReadEmailProgress(job).NotFound,
+
+            // A run that has ended has nobody in flight, whatever the last
+            // save managed to write before the process went away.
+            InProgressCount = RunHasEnded(job) ? 0 : ReadEmailProgress(job).InProgress
         };
+
+        /// <summary>
+        /// Whether the run is over. Read from the status rather than from the
+        /// DTO's own IsFinished, which does not exist yet at the point the
+        /// DTO is being built.
+        /// </summary>
+        private static bool RunHasEnded(ContactValidationJob job) =>
+            job.Status == ValidationJobStatuses.Completed ||
+            job.Status == ValidationJobStatuses.Partial ||
+            job.Status == ValidationJobStatuses.Failed ||
+            job.Status == ValidationJobStatuses.Cancelled;
+
+        /// <summary>The run's stage pipeline, in run order, for the panel.</summary>
+        private static List<EmailStageProgressDto> EmailProgressDtos(ContactValidationJob job)
+        {
+            if (job.CheckType != ValidationCheckTypes.EmailVerification)
+                return new List<EmailStageProgressDto>();
+
+            var progress = ReadEmailProgress(job);
+
+            // Every stage the run is using, not only the ones reached so far,
+            // so the pipeline is laid out from the first save rather than
+            // appearing a box at a time.
+            return job.Stages
+                .Select(stage =>
+                {
+                    var row = progress.Stages.FirstOrDefault(s => s.Stage == stage);
+
+                    return new EmailStageProgressDto
+                    {
+                        Stage = stage,
+
+                        // Its position in this run, which is what the panel
+                        // shows. A reordered preset makes the registry's own
+                        // numbering the wrong answer.
+                        Number = EmailEnrichmentStages.NumberIn(job.Stages, stage),
+
+                        // So the panel can label the two counters: a finder
+                        // passes contacts on, a verifier does not.
+                        Kind = EmailEnrichmentStages.IsVerifier(stage) ? "verifier" : "finder",
+                        Checked = row?.Checked ?? 0,
+                        Found = row?.Found ?? 0,
+                        PassedOn = row?.PassedOn ?? 0,
+                        InProgress = RunHasEnded(job) ? 0 : row?.InProgress ?? 0
+                    };
+                })
+                .ToList();
+        }
     }
 }

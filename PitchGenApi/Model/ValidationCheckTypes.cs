@@ -134,11 +134,11 @@
                 "Employment Match",
                 "Checks against current public evidence whether the person is still at that company in that role."),
             EmailVerification => (
-                "Email discovery and verification",
-                "Finds and confirms the address through the same four stages as the extension: a recent unlock, then Prospeo, then an AI web search, then Hunter. Costs one credit per contact."),
+                "Email Enrichment",
+                "Finds the email address for each contact. If an email already exists and a new one is found, the updated address is provided. The search runs in stages, and a preset decides which of them run and in what order \u2014 including a final check of whether the address is really deliverable."),
             DataEnhancement => (
-                "Customisable Data Enhancement",
-                "Pick the columns you want filled or checked - including your own custom attributes - add an instruction in your own words, and the AI researches each contact and proposes a value for every column it can. Nothing is written until you accept it."),
+                "Data Enrichment",
+                "Pick the columns you want filled or checked, including your own custom attributes. Add an instruction in your own words, and the AI researches each contact and proposes a value for every column it can. Nothing is written until you accept it."),
             _ => (checkType, "")
         };
     }
@@ -154,6 +154,21 @@
         public const string Partial = "partial";
 
         public const string Failed = "failed";
+
+        /// <summary>
+        /// A stop has been asked for and the run has not yet noticed. Batches
+        /// already with the provider are paid for either way, so they are let
+        /// finish rather than abandoned — this is the gap between the click and
+        /// the run actually putting its pen down.
+        /// </summary>
+        public const string Cancelling = "cancelling";
+
+        /// <summary>
+        /// Stopped on purpose. Distinct from <see cref="Failed"/> because
+        /// nothing went wrong: whatever was scored before the stop is kept, and
+        /// the credits the run did not earn are refunded as for any other end.
+        /// </summary>
+        public const string Cancelled = "cancelled";
     }
 
     /// <summary>Per-contact outcome inside a run, used for refunds and retries.</summary>

@@ -1,4 +1,4 @@
-using Microsoft.AspNetCore.Mvc;
+﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 using PitchGenApi.Background;
@@ -217,17 +217,23 @@ namespace PitchGenApi.Controllers
             if (clientId <= 0)
                 return BadRequest(new { success = false, message = "clientId must be greater than 0." });
 
+            // The account's own briefs plus the system ones, which have no
+            // client of their own and belong to everybody.
             var briefs = await _context.contact_fit_briefs
                 .AsNoTracking()
-                .Where(b => b.ClientId == clientId)
-                // Default first, then alphabetical: the run panel preselects the
-                // default and the list reads as "the usual one, then the rest".
+                .Where(b => b.ClientId == clientId || b.IsSystem)
+                // Default first, then the admin-maintained briefs, then the
+                // account's own - each alphabetical. The run panel preselects
+                // the default and the rest read as a plain list.
                 .OrderByDescending(b => b.IsDefault)
+                .ThenByDescending(b => b.IsSystem)
                 .ThenBy(b => b.Name)
                 .Select(b => new ContactFitBriefDto
                 {
                     Id = b.Id,
                     Name = b.Name,
+                    Description = b.Description,
+                    IsSystem = b.IsSystem,
                     BriefText = b.BriefText,
                     IsDefault = b.IsDefault,
                     CreatedAt = b.CreatedAt,
@@ -253,34 +259,73 @@ namespace PitchGenApi.Controllers
 
             var name = dto.Name.Trim();
 
+            // The brief being overwritten, if any. Fetched before the admin
+            // check, because editing a system brief needs the same rights as
+            // creating one however the request is dressed.
+            var existing = dto.Id > 0
+                ? await _context.contact_fit_briefs.FirstOrDefaultAsync(b => b.Id == dto.Id)
+                : null;
+
+            if (dto.Id > 0 && existing == null)
+                return NotFound(new { success = false, message = "That brief no longer exists." });
+
+            var wantsSystem = dto.IsSystem || (existing?.IsSystem ?? false);
+
+            if (wantsSystem && !await CallerIsAdminAsync(dto.ClientId))
+            {
+                return StatusCode(403, new
+                {
+                    success = false,
+                    message = "Only an admin can create or change a system brief."
+                });
+            }
+
+            // A brief the caller neither owns nor may manage.
+            if (existing != null && !existing.IsSystem && existing.ClientId != dto.ClientId)
+                return NotFound(new { success = false, message = "That brief no longer exists." });
+
+            // A system brief is unique among the system briefs; an account's
+            // own is unique within that account. Either is also checked
+            // against the other set, because the panel lists both in one
+            // dropdown, where two identical names say nothing about which is
+            // which.
             var clash = await _context.contact_fit_briefs
-                .AnyAsync(b => b.ClientId == dto.ClientId && b.Name == name && b.Id != dto.Id);
+                .AnyAsync(b => (b.IsSystem || b.ClientId == dto.ClientId) &&
+                               b.Name == name &&
+                               b.Id != dto.Id);
 
             if (clash)
                 return BadRequest(new { success = false, message = $"A brief called '{name}' already exists." });
 
+            var description = dto.Description?.Trim();
+            if (description?.Length > MaxBriefDescriptionLength)
+                description = description[..MaxBriefDescriptionLength];
+
             ContactFitBrief brief;
 
-            if (dto.Id > 0)
+            if (existing != null)
             {
-                var existing = await _context.contact_fit_briefs
-                    .FirstOrDefaultAsync(b => b.Id == dto.Id && b.ClientId == dto.ClientId);
-
-                if (existing == null)
-                    return NotFound(new { success = false, message = "That brief no longer exists." });
-
                 brief = existing;
                 brief.Name = name;
+                brief.Description = string.IsNullOrWhiteSpace(description) ? null : description;
                 brief.BriefText = dto.BriefText;
                 brief.UpdatedAt = DateTime.UtcNow;
                 brief.UpdatedBy = dto.UpdatedBy;
+
+                // Promoting an account's brief to a system one gives up its
+                // owner; demoting one hands it to the admin who did it, a
+                // system brief having no other account to fall back to.
+                brief.IsSystem = wantsSystem;
+                brief.ClientId = wantsSystem ? null : (brief.ClientId ?? dto.ClientId);
             }
             else
             {
                 brief = new ContactFitBrief
                 {
-                    ClientId = dto.ClientId,
+                    ClientId = wantsSystem ? null : dto.ClientId,
+                    IsSystem = wantsSystem,
                     Name = name,
+                    Description = string.IsNullOrWhiteSpace(description) ? null : description,
                     BriefText = dto.BriefText,
                     CreatedAt = DateTime.UtcNow,
                     UpdatedBy = dto.UpdatedBy
@@ -290,7 +335,7 @@ namespace PitchGenApi.Controllers
             }
 
             if (dto.IsDefault)
-                await ClearOtherDefaultsAsync(dto.ClientId, brief);
+                await ClearOtherDefaultsAsync(brief.ClientId, brief);
 
             brief.IsDefault = dto.IsDefault;
 
@@ -303,12 +348,22 @@ namespace PitchGenApi.Controllers
         public async Task<IActionResult> SetDefaultBrief([FromQuery] int clientId, [FromQuery] int briefId)
         {
             var brief = await _context.contact_fit_briefs
-                .FirstOrDefaultAsync(b => b.Id == briefId && b.ClientId == clientId);
+                .FirstOrDefaultAsync(b => b.Id == briefId &&
+                                          (b.ClientId == clientId || b.IsSystem));
 
             if (brief == null)
                 return NotFound(new { success = false, message = "That brief no longer exists." });
 
-            await ClearOtherDefaultsAsync(clientId, brief);
+            if (brief.IsSystem && !await CallerIsAdminAsync(clientId))
+            {
+                return StatusCode(403, new
+                {
+                    success = false,
+                    message = "Only an admin can change a system brief."
+                });
+            }
+
+            await ClearOtherDefaultsAsync(brief.ClientId, brief);
             brief.IsDefault = true;
             brief.UpdatedAt = DateTime.UtcNow;
 
@@ -321,10 +376,21 @@ namespace PitchGenApi.Controllers
         public async Task<IActionResult> DeleteBrief(int id, [FromQuery] int clientId)
         {
             var brief = await _context.contact_fit_briefs
-                .FirstOrDefaultAsync(b => b.Id == id && b.ClientId == clientId);
+                .FirstOrDefaultAsync(b => b.Id == id && (b.ClientId == clientId || b.IsSystem));
 
             if (brief == null)
                 return NotFound(new { success = false, message = "That brief no longer exists." });
+
+            // One account deleting a brief the whole platform scores against
+            // is not something a hidden Delete button can be trusted to stop.
+            if (brief.IsSystem && !await CallerIsAdminAsync(clientId))
+            {
+                return StatusCode(403, new
+                {
+                    success = false,
+                    message = "Only an admin can delete a system brief."
+                });
+            }
 
             _context.contact_fit_briefs.Remove(brief);
             await _context.SaveChangesAsync();
@@ -335,11 +401,14 @@ namespace PitchGenApi.Controllers
             return Ok(new { success = true, message = "Brief deleted. Existing scores were kept." });
         }
 
+        /// <summary>Matches the description column.</summary>
+        private const int MaxBriefDescriptionLength = 500;
+
         /// <summary>
         /// Clears the flag on whatever else currently holds it, so the filtered
         /// unique index cannot be violated by promoting a second brief.
         /// </summary>
-        private async Task ClearOtherDefaultsAsync(int clientId, ContactFitBrief keeping)
+        private async Task ClearOtherDefaultsAsync(int? clientId, ContactFitBrief keeping)
         {
             var others = await _context.contact_fit_briefs
                 .Where(b => b.ClientId == clientId && b.IsDefault)
@@ -353,12 +422,297 @@ namespace PitchGenApi.Controllers
         {
             Id = brief.Id,
             Name = brief.Name,
+            Description = brief.Description,
+            IsSystem = brief.IsSystem,
             BriefText = brief.BriefText,
             IsDefault = brief.IsDefault,
             CreatedAt = brief.CreatedAt,
             UpdatedAt = brief.UpdatedAt,
             UpdatedBy = brief.UpdatedBy
         };
+
+        // =============================================================
+        // Enrichment presets
+        // =============================================================
+        //
+        // A preset is the enrich panel's column selection and instruction,
+        // saved under a name so the same run is one click next week. Scoped to
+        // the client, like a brief, because that is the account the panel runs
+        // in wherever it is opened from.
+
+        /// <summary>
+        /// The ceiling a run enforces, repeated so a preset cannot be saved
+        /// that no run would accept.
+        /// </summary>
+        private const int MaxPresetFields = 25;
+
+        /// <summary>Matches the run's own truncation point.</summary>
+        private const int MaxPresetInstructionLength = 4000;
+
+        /// <summary>Matches the description column.</summary>
+        private const int MaxPresetDescriptionLength = 500;
+
+        /// <summary>
+        /// Whether the account making the call is an admin. System presets are
+        /// shared by every client, so the panel hiding their Edit and Delete
+        /// buttons is a convenience, not the rule that enforces them.
+        /// </summary>
+        private async Task<bool> CallerIsAdminAsync(int clientId) =>
+            clientId > 0 &&
+            await _context.ClientDetails
+                .AsNoTracking()
+                .AnyAsync(client => client.Id == clientId && client.IsAdmin);
+
+        [HttpGet("presets")]
+        public async Task<IActionResult> GetPresets([FromQuery] int clientId)
+        {
+            if (clientId <= 0)
+                return BadRequest(new { success = false, message = "clientId must be greater than 0." });
+
+            // The account's own presets plus the system ones, which have no
+            // client of their own and belong to everybody.
+            var rows = await _context.enrichment_presets
+                .AsNoTracking()
+                .Where(p => p.ClientId == clientId || p.IsSystem)
+                // Default first, then the admin-maintained presets, then the
+                // account's own - each alphabetical. The panel preselects the
+                // default and the rest read as a plain list.
+                .OrderByDescending(p => p.IsDefault)
+                .ThenByDescending(p => p.IsSystem)
+                .ThenBy(p => p.Name)
+                .ToListAsync();
+
+            return Ok(new { success = true, presets = rows.Select(ToDto).ToList() });
+        }
+
+        [HttpPost("presets")]
+        public async Task<IActionResult> SavePreset([FromBody] SaveEnrichmentPresetDto dto)
+        {
+            if (dto == null || dto.ClientId <= 0)
+                return BadRequest(new { success = false, message = "A valid client is required." });
+
+            if (string.IsNullOrWhiteSpace(dto.Name))
+                return BadRequest(new { success = false, message = "Give the preset a name." });
+
+            // Duplicates would make the chips lie about how many columns a run
+            // covers, and the ceiling is the run's, not this endpoint's.
+            var fields = (dto.Fields ?? new List<string>())
+                .Select(f => f?.Trim() ?? "")
+                .Where(f => f.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (fields.Count == 0)
+                return BadRequest(new { success = false, message = "Pick at least one column before saving a preset." });
+
+            if (fields.Count > MaxPresetFields)
+            {
+                return BadRequest(new
+                {
+                    success = false,
+                    message = $"A preset can hold at most {MaxPresetFields} columns."
+                });
+            }
+
+            var name = dto.Name.Trim();
+
+            // The preset being overwritten, if any. Fetched before the admin
+            // check, because editing a system preset needs the same rights as
+            // creating one however the request is dressed.
+            var existing = dto.Id > 0
+                ? await _context.enrichment_presets.FirstOrDefaultAsync(p => p.Id == dto.Id)
+                : null;
+
+            if (dto.Id > 0 && existing == null)
+                return NotFound(new { success = false, message = "That preset no longer exists." });
+
+            var wantsSystem = dto.IsSystem || (existing?.IsSystem ?? false);
+
+            if (wantsSystem && !await CallerIsAdminAsync(dto.ClientId))
+            {
+                return StatusCode(403, new
+                {
+                    success = false,
+                    message = "Only an admin can create or change a system preset."
+                });
+            }
+
+            // A preset the caller neither owns nor may manage.
+            if (existing != null && !existing.IsSystem && existing.ClientId != dto.ClientId)
+                return NotFound(new { success = false, message = "That preset no longer exists." });
+
+            // A system preset is unique among the system presets; an account's
+            // own is unique within that account. Either is also checked
+            // against the other set, because the panel lists both in one
+            // dropdown, where two identical names say nothing about which is
+            // which.
+            var clash = await _context.enrichment_presets
+                .AnyAsync(p => (p.IsSystem || p.ClientId == dto.ClientId) &&
+                               p.Name == name &&
+                               p.Id != dto.Id);
+
+            if (clash)
+                return BadRequest(new { success = false, message = $"A preset called '{name}' already exists." });
+
+            var instructions = dto.Instructions?.Trim();
+            if (instructions?.Length > MaxPresetInstructionLength)
+                instructions = instructions[..MaxPresetInstructionLength];
+
+            var description = dto.Description?.Trim();
+            if (description?.Length > MaxPresetDescriptionLength)
+                description = description[..MaxPresetDescriptionLength];
+
+            EnrichmentPreset preset;
+
+            if (existing != null)
+            {
+                preset = existing;
+                preset.Name = name;
+                preset.Description = string.IsNullOrWhiteSpace(description) ? null : description;
+                preset.FieldsJson = JsonConvert.SerializeObject(fields);
+                preset.Instructions = string.IsNullOrWhiteSpace(instructions) ? null : instructions;
+                preset.KeepOriginal = dto.KeepOriginal;
+                preset.UpdatedAt = DateTime.UtcNow;
+                preset.UpdatedBy = dto.UpdatedBy;
+
+                // Promoting an account's preset to a system one gives up its
+                // owner; demoting one hands it to the admin who did it, a
+                // system preset having no other account to fall back to.
+                preset.IsSystem = wantsSystem;
+                preset.ClientId = wantsSystem ? null : (preset.ClientId ?? dto.ClientId);
+            }
+            else
+            {
+                preset = new EnrichmentPreset
+                {
+                    ClientId = wantsSystem ? null : dto.ClientId,
+                    IsSystem = wantsSystem,
+                    Name = name,
+                    Description = string.IsNullOrWhiteSpace(description) ? null : description,
+                    FieldsJson = JsonConvert.SerializeObject(fields),
+                    Instructions = string.IsNullOrWhiteSpace(instructions) ? null : instructions,
+                    KeepOriginal = dto.KeepOriginal,
+                    CreatedAt = DateTime.UtcNow,
+                    UpdatedBy = dto.UpdatedBy
+                };
+
+                _context.enrichment_presets.Add(preset);
+            }
+
+            if (dto.IsDefault)
+                await ClearOtherPresetDefaultsAsync(preset.ClientId, preset);
+
+            preset.IsDefault = dto.IsDefault;
+
+            await _context.SaveChangesAsync();
+
+            return Ok(new { success = true, preset = ToDto(preset) });
+        }
+
+        [HttpPost("presets/set-default")]
+        public async Task<IActionResult> SetDefaultPreset([FromQuery] int clientId, [FromQuery] int presetId)
+        {
+            var preset = await _context.enrichment_presets
+                .FirstOrDefaultAsync(p => p.Id == presetId &&
+                                          (p.ClientId == clientId || p.IsSystem));
+
+            if (preset == null)
+                return NotFound(new { success = false, message = "That preset no longer exists." });
+
+            if (preset.IsSystem && !await CallerIsAdminAsync(clientId))
+            {
+                return StatusCode(403, new
+                {
+                    success = false,
+                    message = "Only an admin can change a system preset."
+                });
+            }
+
+            await ClearOtherPresetDefaultsAsync(preset.ClientId, preset);
+            preset.IsDefault = true;
+            preset.UpdatedAt = DateTime.UtcNow;
+
+            await _context.SaveChangesAsync();
+
+            return Ok(new { success = true, preset = ToDto(preset) });
+        }
+
+        [HttpPost("presets/delete/{id}")]
+        public async Task<IActionResult> DeletePreset(int id, [FromQuery] int clientId)
+        {
+            var preset = await _context.enrichment_presets
+                .FirstOrDefaultAsync(p => p.Id == id && (p.ClientId == clientId || p.IsSystem));
+
+            if (preset == null)
+                return NotFound(new { success = false, message = "That preset no longer exists." });
+
+            // One account deleting a preset the whole platform runs from is
+            // not something a hidden Delete button can be trusted to prevent.
+            if (preset.IsSystem && !await CallerIsAdminAsync(clientId))
+            {
+                return StatusCode(403, new
+                {
+                    success = false,
+                    message = "Only an admin can delete a system preset."
+                });
+            }
+
+            _context.enrichment_presets.Remove(preset);
+            await _context.SaveChangesAsync();
+
+            // Runs started from it are untouched: a preset is a shortcut to a
+            // selection, not a record of what was run.
+            return Ok(new { success = true, message = "Preset deleted." });
+        }
+
+        /// <summary>
+        /// Clears the flag on whatever else currently holds it, so the
+        /// filtered unique index cannot be violated by promoting a second one.
+        /// </summary>
+        private async Task ClearOtherPresetDefaultsAsync(int? clientId, EnrichmentPreset keeping)
+        {
+            // Scoped to the same owner the unique index is: one default per
+            // account, and one among the system presets, which stands in for
+            // an account that has not chosen its own.
+            var others = await _context.enrichment_presets
+                .Where(p => p.ClientId == clientId && p.IsDefault)
+                .ToListAsync();
+
+            foreach (var other in others.Where(o => !ReferenceEquals(o, keeping)))
+                other.IsDefault = false;
+        }
+
+        private static EnrichmentPresetDto ToDto(EnrichmentPreset preset)
+        {
+            List<string> fields;
+
+            try
+            {
+                // A row hand-edited in SSMS should cost one empty preset, not
+                // a 500 that takes the whole list down with it.
+                fields = JsonConvert.DeserializeObject<List<string>>(preset.FieldsJson ?? "[]")
+                         ?? new List<string>();
+            }
+            catch (JsonException)
+            {
+                fields = new List<string>();
+            }
+
+            return new EnrichmentPresetDto
+            {
+                Id = preset.Id,
+                Name = preset.Name,
+                Description = preset.Description,
+                IsSystem = preset.IsSystem,
+                Fields = fields,
+                Instructions = preset.Instructions,
+                KeepOriginal = preset.KeepOriginal,
+                IsDefault = preset.IsDefault,
+                CreatedAt = preset.CreatedAt,
+                UpdatedAt = preset.UpdatedAt,
+                UpdatedBy = preset.UpdatedBy
+            };
+        }
 
          //=============================================================
          //Runs
@@ -390,7 +744,128 @@ namespace PitchGenApi.Controllers
             if (job == null)
                 return NotFound(new { success = false, message = "No such validation run." });
 
-            return Ok(new { success = true, job = ContactValidationService.ToDto(job) });
+            var dto = ContactValidationService.ToDto(job);
+
+            (dto.HighScoreCount, dto.LowScoreCount, dto.InconclusiveCount,
+             dto.ProposedUpdateCount, dto.ConfirmedCount) = await RunTallyAsync(job);
+
+            return Ok(new { success = true, job = dto });
+        }
+
+        /// <summary>
+        /// Stops a run that is still going. What it scored before the stop is
+        /// kept — those contacts were paid for and the work is done — and the
+        /// credits it never earned are refunded, exactly as when a run ends any
+        /// other way.
+        /// </summary>
+        [HttpPost("job/{id}/stop")]
+        public async Task<IActionResult> StopJob(int id, [FromQuery] int clientId)
+        {
+            if (clientId <= 0)
+                return BadRequest(new { success = false, message = "clientId must be greater than 0." });
+
+            var (stopped, message) = await _validationService.RequestStopAsync(id, clientId);
+
+            if (!stopped)
+                return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+        /// <summary>
+        /// The score at or above which a result reads as a pass. The same
+        /// boundary the grid's colour bands start at, so the run's tiles and
+        /// the cells they summarise can never disagree.
+        /// </summary>
+        private const int PassingScoreFloor = 70;
+
+        /// <summary>
+        /// How one run's scores are spread: at or above the passing mark, below
+        /// it, and finished but unscored.
+        ///
+        /// Counted over the job's own items rather than over every validation
+        /// row the contact has, because a contact carries a score from the last
+        /// run of this check until this one overwrites it. Counting those would
+        /// show a full set of results the moment a run started. Only items this
+        /// run has marked completed are included, so the tiles climb with the
+        /// progress bar instead of running ahead of it.
+        /// </summary>
+        private async Task<(int High, int Low, int Inconclusive, int Proposed, int Confirmed)>
+            RunTallyAsync(ContactValidationJob job)
+        {
+            var done = _context.contact_validation_job_items
+                .AsNoTracking()
+                .Where(item => item.JobId == job.Id &&
+                               item.Status == ValidationItemStatuses.Completed)
+                .Select(item => item.ContactId);
+
+            var rows = _context.contact_validations
+                .AsNoTracking()
+                .Where(v => v.ClientId == job.ClientId && done.Contains(v.ContactId));
+
+            // Both the score and the proposals live in a different column per
+            // check, and which one is known only at run time — so the columns
+            // are chosen here rather than in the query.
+            IQueryable<RunTallyRow>? picked = ValidationCheckTypes.Normalize(job.CheckType) switch
+            {
+                ValidationCheckTypes.ContactFit => rows.Select(v => new RunTallyRow
+                {
+                    Score = v.ContactFitConfidence,
+                    Suggestions = v.ContactFitSuggestionsJson
+                }),
+                ValidationCheckTypes.DataIntegrity => rows.Select(v => new RunTallyRow
+                {
+                    Score = v.DataIntegrityConfidence,
+                    Suggestions = v.DataIntegritySuggestionsJson
+                }),
+                ValidationCheckTypes.LiveContact => rows.Select(v => new RunTallyRow
+                {
+                    Score = v.LiveContactConfidence,
+                    Suggestions = v.LiveContactSuggestionsJson
+                }),
+                ValidationCheckTypes.EmailVerification => rows.Select(v => new RunTallyRow
+                {
+                    Score = v.EmailValidityConfidence,
+                    Suggestions = v.EmailValiditySuggestionsJson
+                }),
+                ValidationCheckTypes.DataEnhancement => rows.Select(v => new RunTallyRow
+                {
+                    Score = v.DataEnhancementConfidence,
+                    Suggestions = v.DataEnhancementSuggestionsJson
+                }),
+                _ => null
+            };
+
+            if (picked == null)
+                return (0, 0, 0, 0, 0);
+
+            var high = await picked.CountAsync(r => r.Score.HasValue && r.Score.Value >= PassingScoreFloor);
+            var low = await picked.CountAsync(r => r.Score.HasValue && r.Score.Value < PassingScoreFloor);
+
+            // Finished, but the model gave back nothing usable. Worth its own
+            // tile rather than being folded into the failures, which are the
+            // contacts the run could not process at all.
+            var completed = await done.CountAsync();
+
+            // An empty array is a contact the run looked at and had nothing to
+            // say about, which is a confirmation rather than a proposal — so it
+            // is excluded here as deliberately as a null is.
+            var proposed = await picked.CountAsync(r =>
+                r.Suggestions != null && r.Suggestions != "" && r.Suggestions != "[]");
+
+            // Reached a conclusion and proposed no change: the record was
+            // already right, which for an enrich run is a result rather than
+            // the absence of one.
+            var confirmed = Math.Max(0, high + low - proposed);
+
+            return (high, low, Math.Max(0, completed - high - low), proposed, confirmed);
+        }
+
+        /// <summary>The two columns the run tally reads, per contact.</summary>
+        private sealed class RunTallyRow
+        {
+            public int? Score { get; set; }
+            public string? Suggestions { get; set; }
         }
 
         /// <summary>
@@ -804,7 +1279,8 @@ namespace PitchGenApi.Controllers
             var now = DateTime.UtcNow;
 
             var (applied, refused) = await ApplyPendingSuggestionsAsync(
-                request.ClientId, contact, checkType, pending, request.ResolvedBy, now);
+                request.ClientId, contact, checkType, pending, request.ResolvedBy, now,
+                PreservesOriginals(row));
 
             if (applied.Count == 0)
             {
@@ -927,7 +1403,8 @@ namespace PitchGenApi.Controllers
                     continue;
 
                 var (applied, refused) = await ApplyPendingSuggestionsAsync(
-                    request.ClientId, contact, checkType, pending, request.ResolvedBy, now);
+                    request.ClientId, contact, checkType, pending, request.ResolvedBy, now,
+                    PreservesOriginals(row));
 
                 refusedCount += refused.Count;
 
@@ -1002,7 +1479,8 @@ namespace PitchGenApi.Controllers
             string checkType,
             List<ValidationSuggestionDto> pending,
             string? resolvedBy,
-            DateTime now)
+            DateTime now,
+            bool preserveOriginals)
         {
             var applied = new List<object>();
             var refused = new List<string>();
@@ -1014,7 +1492,7 @@ namespace PitchGenApi.Controllers
                 if (checkType == ValidationCheckTypes.DataEnhancement)
                 {
                     outcome = await ApplyEnhancementValueAsync(
-                        clientId, contact, suggestion, now);
+                        clientId, contact, suggestion, now, resolvedBy, preserveOriginals);
                 }
                 else if (ValidationSuggestionFields.IsWritableBy(checkType, suggestion.Field) &&
                          ValidationSuggestionFields.Apply(contact, suggestion.Field, suggestion.Suggested))
@@ -1023,6 +1501,12 @@ namespace PitchGenApi.Controllers
                     {
                         field = suggestion.Field,
                         columnKey = suggestion.Field,
+                        // The other four checks keep no originals: they correct
+                        // what the record claims rather than filling columns
+                        // the user chose. Sent as null so every accept response
+                        // has the same shape.
+                        originalColumnKey = (string?)null,
+                        originalValue = (string?)null,
                         value = suggestion.Suggested,
                         fullName = contact.full_name,
                         firstName = contact.first_name,
@@ -1125,7 +1609,8 @@ namespace PitchGenApi.Controllers
                 if (checkType == ValidationCheckTypes.DataEnhancement)
                 {
                     applied = await ApplyEnhancementValueAsync(
-                        request.ClientId, contact, suggestion, now);
+                        request.ClientId, contact, suggestion, now,
+                        request.ResolvedBy, PreservesOriginals(row));
 
                     if (applied == null)
                     {
@@ -1163,6 +1648,8 @@ namespace PitchGenApi.Controllers
                         // patching a row never has to know which checks that
                         // is true of.
                         columnKey = suggestion.Field,
+                        originalColumnKey = (string?)null,
+                        originalValue = (string?)null,
                         value = suggestion.Suggested,
                         // The name write also rebuilds the two split columns,
                         // and the grid shows those rather than full_name, so it
@@ -1233,11 +1720,86 @@ namespace PitchGenApi.Controllers
         /// attributes is also what stops a suggestion row naming
         /// <c>custom:17</c> from reaching another client's attribute 17.
         /// </remarks>
+        /// <summary>
+        /// Whether this contact's enhancement run was told to keep the values
+        /// it replaces. Null - a run from before the box existed - reads as
+        /// yes, because an unwanted copy costs a hidden column and a missing
+        /// one costs the value.
+        /// </summary>
+        private static bool PreservesOriginals(ContactValidation row) =>
+            row.DataEnhancementPreserveOriginals != false;
+
+        /// <summary>
+        /// A copy that was taken just now, and what the grid should call it.
+        /// Null from <see cref="CaptureOriginalAsync"/> when there was nothing
+        /// new to take.
+        /// </summary>
+        private sealed record CapturedOriginal(string ColumnKey, string? Value);
+
+        /// <summary>
+        /// Keeps the value a column is about to lose, unless this contact and
+        /// column have been through enrichment before.
+        /// </summary>
+        /// <remarks>
+        /// The second-run rule lives here and in the unique index on
+        /// (contact_id, field_key). This check is what keeps the common path
+        /// quiet; the index is what makes the rule true, including for two
+        /// accepts that race on the same cell.
+        ///
+        /// Returns null when a copy already exists, which is also the right
+        /// answer for the caller: the row on screen was loaded with that
+        /// earlier copy already in it, so there is nothing to patch. The value
+        /// returned is the one just captured, not the one already stored, so a
+        /// patched row can never disagree with the database.
+        /// </remarks>
+        private async Task<CapturedOriginal?> CaptureOriginalAsync(
+            int clientId,
+            int contactId,
+            string fieldKey,
+            string fieldLabel,
+            string? previousValue,
+            DateTime now,
+            string? capturedBy)
+        {
+            var label = string.IsNullOrWhiteSpace(fieldLabel) ? fieldKey : fieldLabel.Trim();
+
+            // Local first: a bulk accept adds rows it has not saved yet, and
+            // the database cannot see those. Without this, two suggestions for
+            // the same cell in one request would both insert and the save would
+            // fail on the index, losing the whole batch.
+            var alreadyPending = _context.contact_original_values.Local.Any(
+                existing => existing.ContactId == contactId &&
+                            string.Equals(existing.FieldKey, fieldKey, StringComparison.OrdinalIgnoreCase));
+
+            if (alreadyPending) return null;
+
+            var alreadyStored = await _context.contact_original_values
+                .AnyAsync(existing =>
+                    existing.ContactId == contactId && existing.FieldKey == fieldKey);
+
+            if (alreadyStored) return null;
+
+            _context.contact_original_values.Add(new ContactOriginalValue
+            {
+                ClientId = clientId,
+                ContactId = contactId,
+                FieldKey = fieldKey,
+                FieldLabel = label.Length > 200 ? label[..200] : label,
+                OriginalValue = previousValue,
+                CapturedAt = now,
+                CapturedBy = capturedBy
+            });
+
+            return new CapturedOriginal(ContactOriginalValues.LabelFor(label), previousValue);
+        }
+
         private async Task<object?> ApplyEnhancementValueAsync(
             int clientId,
             PitchGenApi.Models.Contact contact,
             ValidationSuggestionDto suggestion,
-            DateTime now)
+            DateTime now,
+            string? resolvedBy,
+            bool preserveOriginals)
         {
             var value = suggestion.Suggested?.Trim();
 
@@ -1247,12 +1809,28 @@ namespace PitchGenApi.Controllers
             {
                 var key = DataEnhancementFields.NormalizeSystem(suggestion.Field);
 
-                if (key == null || !DataEnhancementFields.ApplySystem(contact, key, value))
+                if (key == null) return null;
+
+                // Read before the write, and captured before it too: once
+                // ApplySystem has run, what the column used to hold exists
+                // nowhere - the suggestion's own "current" side is replaced
+                // wholesale by the next run over this contact.
+                var previous = DataEnhancementFields.ReadSystem(contact, key);
+
+                if (!DataEnhancementFields.ApplySystem(contact, key, value))
                     return null;
+
+                var captured = preserveOriginals
+                    ? await CaptureOriginalAsync(
+                        clientId, contact.id, key,
+                        DataEnhancementFields.SystemLabel(key), previous, now, resolvedBy)
+                    : null;
 
                 return new
                 {
                     field = key,
+                    originalColumnKey = captured?.ColumnKey,
+                    originalValue = captured?.Value,
                     // Not the same string as the key for the four company
                     // columns: they reach the browser camel-cased, and a patch
                     // written under the key would change nothing on screen.
@@ -1276,6 +1854,18 @@ namespace PitchGenApi.Controllers
                 .FirstOrDefaultAsync(row =>
                     row.contact_id == contact.id && row.field_id == customField.id);
 
+            // A contact with no row for this attribute had it empty, which is
+            // the commonest case for this check and a real original: captured
+            // as null so a later run cannot mistake the enriched value for one.
+            var previousCustom = existing?.value;
+
+            var capturedCustom = preserveOriginals
+                ? await CaptureOriginalAsync(
+                    clientId, contact.id,
+                    DataEnhancementFields.CustomKey(customField.id),
+                    customField.field_name, previousCustom, now, resolvedBy)
+                : null;
+
             if (existing == null)
             {
                 _context.contact_custom_field_values.Add(new ContactCustomFieldValue
@@ -1295,6 +1885,8 @@ namespace PitchGenApi.Controllers
             return new
             {
                 field = suggestion.Field,
+                originalColumnKey = capturedCustom?.ColumnKey,
+                originalValue = capturedCustom?.Value,
                 // A custom attribute has no column of its own on the row; the
                 // name below is where it actually lives.
                 columnKey = (string?)null,
