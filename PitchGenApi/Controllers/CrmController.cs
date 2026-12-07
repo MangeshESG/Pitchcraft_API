@@ -3321,7 +3321,9 @@ namespace PitchGenApi.Controllers
             [FromQuery] int pageNumber = 1,
             [FromQuery] int pageSize = 8,
             [FromQuery] string? search = null,
-            [FromQuery] bool favoritesOnly = false)
+            [FromQuery] bool favoritesOnly = false,
+            [FromQuery] string? sortBy = null,
+            [FromQuery] string? sortDirection = null)
         {
             try
             {
@@ -3360,10 +3362,23 @@ namespace PitchGenApi.Controllers
                         (c.country_or_address != null && EF.Functions.Like(c.country_or_address, searchPattern)));
                 }
 
-                var rows = await contactsQuery
-                    .OrderBy(c => c.full_name != null && EF.Functions.Like(c.full_name.Trim(), "[A-Za-z]%") ? 0 : 1)
-                    .ThenBy(c => c.full_name != null ? c.full_name.Trim() : "")
-                    .ThenBy(c => c.id)
+                var descending = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
+                var orderedContacts = (sortBy?.ToLowerInvariant()) switch
+                {
+                    "email" => OrderContactText(contactsQuery, c => c.email, descending),
+                    "company_name" => OrderContactText(contactsQuery, c => c.company_name, descending),
+                    "job_title" => OrderContactText(contactsQuery, c => c.job_title, descending),
+                    "country_or_address" => OrderContactText(contactsQuery, c => c.country_or_address, descending),
+                    "status" => OrderContacts(contactsQuery, c => c.email_sent_at != null ? 2 : c.updated_at != null ? 1 : 0, descending),
+                    "favorite" => OrderContacts(contactsQuery, c => _context.favorite_contacts.Any(f => f.client_id == clientId && f.contact_id == c.id), descending),
+                    "full_name" when descending => OrderContactText(contactsQuery, c => c.full_name, true),
+                    _ => contactsQuery
+                        .OrderBy(c => c.full_name != null && EF.Functions.Like(c.full_name.Trim(), "[A-Za-z]%") ? 0 : 1)
+                        .ThenBy(c => c.full_name != null ? c.full_name.Trim() : "")
+                        .ThenBy(c => c.id)
+                };
+
+                var rows = await orderedContacts
                     .Skip((pageNumber - 1) * pageSize)
                     .Take(pageSize + 1)
                     .Select(c => new
