@@ -62,6 +62,17 @@ namespace PitchGenApi.Helpers
             await smtp.SendMailAsync(msg);
         }
 
+        public async Task SendContactDownloadNotification(Dictionary<string, string> values)
+        {
+            var template = await _context.EmailTemplates.AsNoTracking()
+                .FirstOrDefaultAsync(item => item.TemplateName == "ContactDownloadNotification")
+                ?? throw new InvalidOperationException("ContactDownloadNotification template not found.");
+
+            await SendAsync("support@pitchkraft.ai",
+                _templateHelper.ReplacePlaceholders(template.Subject, values),
+                _templateHelper.ReplacePlaceholders(template.Body, values));
+        }
+
         // 1️⃣ OTP Email
         public async Task SendOtpEmail(string to, string otp, string firstName, string ip, string browser)
         {

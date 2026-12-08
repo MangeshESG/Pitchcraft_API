@@ -22,6 +22,8 @@ using System.Linq.Expressions;
 using System.Security.Cryptography;
 using PitchGenApi.Interfaces;
 using PitchGenApi.Services;
+using Microsoft.AspNetCore.Authorization;
+using System.Net;
 
 
 
@@ -32,6 +34,86 @@ namespace PitchGenApi.Controllers
     [Route("api/[controller]")]
     public class CrmController : ControllerBase
     {
+        public sealed class ContactDownloadNotificationRequest
+        {
+            public int ClientId { get; set; }
+            public string? SourceType { get; set; }
+            public string? SourceName { get; set; }
+            public int SourceId { get; set; }
+            public string? ContactSelection { get; set; }
+            public int ContactCount { get; set; }
+            public string? ColumnSelection { get; set; }
+            public string[]? Columns { get; set; }
+            public int EmptyColumnsExcluded { get; set; }
+            public string? FileFormat { get; set; }
+            public string? FileName { get; set; }
+            public string? PageUrl { get; set; }
+            public string? SourceLocation { get; set; }
+            public string? Browser { get; set; }
+            public string? OperatingSystem { get; set; }
+            public string? Device { get; set; }
+            public string? BrowserLanguage { get; set; }
+        }
+
+        [Authorize]
+        [HttpPost("contact-download-notification")]
+        public async Task<IActionResult> NotifyContactDownload([FromBody] ContactDownloadNotificationRequest request)
+        {
+            if (request.ClientId <= 0 || request.ContactCount <= 0 || request.Columns is not { Length: > 0 }
+                || request.Columns.Length > 300 || request.SourceId < -1
+                || request.SourceType is not ("List" or "View" or "Segment")
+                || request.FileFormat is not ("CSV" or "Excel")
+                || string.IsNullOrWhiteSpace(request.FileName))
+                return BadRequest(new { message = "Invalid download details." });
+
+            if (!await _context.ClientDetails.AnyAsync(client => client.Id == request.ClientId))
+                return NotFound(new { message = "Client not found." });
+
+            if (!int.TryParse(User.FindFirst("UserId")?.Value, out var downloaderId))
+                return Unauthorized();
+            var downloader = await _context.ClientDetails.AsNoTracking()
+                .Where(item => item.Id == downloaderId)
+                .Select(item => new { item.FirstName, item.LastName, item.Email, item.Username })
+                .FirstOrDefaultAsync();
+            if (downloader == null)
+                return Unauthorized();
+
+            string Clean(string? value) => WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(value) ? "Not available" : value.Trim()[..Math.Min(value.Trim().Length, 1000)]);
+            var client = await _context.ClientDetails.AsNoTracking()
+                .Where(item => item.Id == request.ClientId)
+                .Select(item => new { item.CompanyName }).FirstAsync();
+            var downloadedByName = $"{downloader.FirstName} {downloader.LastName}".Trim();
+            var timestamp = DateTimeOffset.UtcNow;
+            var values = new Dictionary<string, string>
+            {
+                ["DownloadedByName"] = Clean(string.IsNullOrEmpty(downloadedByName) ? downloader.Username : downloadedByName),
+                ["DownloadedByEmail"] = Clean(downloader.Email),
+                ["Workspace"] = Clean(client.CompanyName),
+                ["SourceType"] = Clean(request.SourceType),
+                ["SourceName"] = Clean(request.SourceName),
+                ["SourceId"] = request.SourceId.ToString(CultureInfo.InvariantCulture),
+                ["ContactSelection"] = Clean(request.ContactSelection),
+                ["ContactCount"] = request.ContactCount.ToString("N0", CultureInfo.InvariantCulture),
+                ["ColumnSelection"] = Clean(request.ColumnSelection),
+                ["ColumnCount"] = request.Columns.Length.ToString(CultureInfo.InvariantCulture),
+                ["EmptyColumnsExcluded"] = request.EmptyColumnsExcluded.ToString(CultureInfo.InvariantCulture),
+                ["FileFormat"] = Clean(request.FileFormat),
+                ["FileName"] = Clean(request.FileName),
+                ["Status"] = "Successful",
+                ["ColumnsDownloaded"] = string.Join(", ", request.Columns.Select(Clean)),
+                ["Timestamp"] = timestamp.ToString("dd MMMM yyyy, HH:mm:ss 'UTC'", CultureInfo.InvariantCulture),
+                ["IpAddress"] = Clean(HttpContext.Connection.RemoteIpAddress?.ToString()),
+                ["PageUrl"] = Clean(request.PageUrl),
+                ["SourceLocation"] = Clean(request.SourceLocation),
+                ["Browser"] = Clean(request.Browser),
+                ["OperatingSystem"] = Clean(request.OperatingSystem),
+                ["Device"] = Clean(request.Device),
+                ["BrowserLanguage"] = Clean(request.BrowserLanguage),
+                ["UserAgent"] = Clean(Request.Headers.UserAgent.ToString())
+            };
+            await _emailSender.SendContactDownloadNotification(values);
+            return Ok(new { message = "Notification sent." });
+        }
         public sealed class SaveQaQuestionRequest
         {
             public int ClientId { get; set; }
@@ -502,12 +584,14 @@ namespace PitchGenApi.Controllers
         private readonly AppDbContext _context;
         private readonly ContactRepository _contactRepository;
         private readonly IUnsubscribeRepository _unsubscribeRepository;
+        private readonly IRegisterEmailSender _emailSender;
 
-        public CrmController(AppDbContext context, ContactRepository contactRepository, IUnsubscribeRepository unsubscribeRepository)
+        public CrmController(AppDbContext context, ContactRepository contactRepository, IUnsubscribeRepository unsubscribeRepository, IRegisterEmailSender emailSender)
         {
             _context = context;
             _contactRepository = contactRepository;
             _unsubscribeRepository = unsubscribeRepository;
+            _emailSender = emailSender;
         }
 
         // ===========================================================

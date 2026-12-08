@@ -12,5 +12,6 @@ namespace PitchGenApi.Helpers
         Task DomainVerifyOTP(string Email, string otp, string firstName,string ip, string browser, string username);
         Task LoginDetect(ClientDetails user, string ip, string browser);
         Task StopGenrationMail(EmailRequest req, string ip, string browser);
+        Task SendContactDownloadNotification(Dictionary<string, string> values);
     }
 }
