@@ -1,7 +1,8 @@
-﻿namespace PitchGenApi.Services
+﻿﻿namespace PitchGenApi.Services
 {
     using Newtonsoft.Json;
     using Newtonsoft.Json.Linq;
+    using PitchGenApi.Helpers;
     using PitchGenApi.Interfaces;
     using PitchGenApi.Model;
     using PitchGenApi.Model.DTOs;
@@ -71,6 +72,13 @@
         /// </summary>
         private readonly IZeroBounceEmailService _zeroBounceService;
 
+        /// <summary>
+        /// The known email pattern stage's memory. Read by that stage, and fed
+        /// by every other one: each winner, each verdict and each AI pattern
+        /// block is evidence for the next contact at the same company.
+        /// </summary>
+        private readonly IEmailPatternService _patterns;
+
         public EmailUnlockService(
             IExtensionRepository extensionRepository,
             ContactRepository contactRepository,
@@ -81,7 +89,8 @@
             IPromptSettingsService promptSettings,
             IHunterEmailService hunterService,
             IProspeoEmailService prospeoService,
-            IZeroBounceEmailService zeroBounceService)
+            IZeroBounceEmailService zeroBounceService,
+            IEmailPatternService patterns)
         {
             _extensionRepository = extensionRepository;
             _contactRepository = contactRepository;
@@ -93,6 +102,7 @@
             _hunterService = hunterService;
             _prospeoService = prospeoService;
             _zeroBounceService = zeroBounceService;
+            _patterns = patterns;
         }
 
         /// <summary>
@@ -223,6 +233,21 @@
             /// looking for a better one.
             /// </summary>
             public bool IsSettled => Best is { } best && best.Confidence >= Threshold;
+
+            /// <summary>
+            /// True when the preset is a branching flow. The arrows then
+            /// decide what runs next, so nothing is skipped for being
+            /// "settled", and verification judges the address the path just
+            /// found rather than the best one overall.
+            /// </summary>
+            public bool FlowMode { get; set; }
+
+            /// <summary>
+            /// The most recent address no verification has looked at yet:
+            /// what a verification box in a flow is checking.
+            /// </summary>
+            public EmailCandidate? LatestUnverified =>
+                Candidates.LastOrDefault(candidate => !candidate.Verified);
 
             public void Offer(
                 string? email,
@@ -362,17 +387,19 @@
             }
 
             // ----------------------------------------------------- the pipeline
-            // One pass, in the preset's order. Each stage decides for itself
-            // whether it has anything to work with, and adds exactly one entry
-            // to the trail either way: "asked and it had nothing" and "never
-            // asked" are different facts, and the run's figures are counted
-            // from the difference.
-            foreach (var stageKey in stages)
+            // One stage, and whether it found (or, for verification, passed)
+            // an address. Each stage decides for itself whether it has
+            // anything to work with, and adds exactly one entry to the trail
+            // either way: "asked and it had nothing" and "never asked" are
+            // different facts, and the run's figures are counted from the
+            // difference. Its outcome is read back off that entry, so "found"
+            // means exactly what the trail calls a hit.
+            async Task<bool> RunStageAsync(string stageKey, List<string> ranSoFar, bool skipWhenSettled)
             {
                 var definition = EmailEnrichmentStages.Find(stageKey);
 
                 if (definition == null)
-                    continue;
+                    return false;
 
                 var traceName = TraceNameOf(stageKey);
 
@@ -380,15 +407,16 @@
                 // confidently. This is the old cascade's "stop at the first
                 // stage that produces an address", stated as a rule instead of
                 // as a return statement — which is what lets the stages be
-                // reordered at all.
-                if (definition.Kind == EmailStageKind.Finder && context.IsSettled)
+                // reordered at all. A flow does not use it: there the arrows
+                // say what runs next.
+                if (skipWhenSettled && definition.Kind == EmailStageKind.Finder && context.IsSettled)
                 {
                     Stage(traceName, "skipped",
                         "An earlier stage already found " + context.Best!.Email +
                         " at " + context.Best.Confidence + "%, at or above the " +
                         context.Threshold + "% threshold, so this stage was not asked.", 0);
 
-                    continue;
+                    return false;
                 }
 
                 if (definition.NeedsLinkedInUrl && string.IsNullOrWhiteSpace(request.LinkedInUrl))
@@ -401,10 +429,12 @@
                     Stage(traceName, "skipped",
                         "This contact has no LinkedIn URL, which is the only thing this stage can look up.", 0);
 
-                    continue;
+                    return false;
                 }
 
                 Beginning(stageKey);
+
+                var trailBefore = diagnostics.Stages.Count;
 
                 switch (stageKey)
                 {
@@ -412,12 +442,16 @@
                         await RunRecentlyFoundStageAsync(context, Stage);
                         break;
 
+                    case EmailEnrichmentStages.KnownPattern:
+                        await RunKnownPatternStageAsync(context, Stage, cancellationToken);
+                        break;
+
                     case EmailEnrichmentStages.PrimarySources:
                         await RunPrimarySourcesStageAsync(context, Stage, cancellationToken);
                         break;
 
                     case EmailEnrichmentStages.OnlineSources:
-                        await RunOnlineSourcesStageAsync(context, Stage);
+                        await RunOnlineSourcesStageAsync(context, Stage, cancellationToken);
                         break;
 
                     case EmailEnrichmentStages.HigherSources:
@@ -425,13 +459,86 @@
                         break;
 
                     case EmailEnrichmentStages.EmailVerification:
-                        await RunEmailVerificationStageAsync(context, stages, Stage, cancellationToken);
+                        await RunEmailVerificationStageAsync(context, ranSoFar, Stage, cancellationToken);
                         break;
+                }
+
+                var entry = diagnostics.Stages
+                    .Skip(trailBefore)
+                    .LastOrDefault(e => e.Name == traceName);
+
+                return entry?.Outcome == "hit";
+            }
+
+            // Which ending a flow reached. A list preset, and a flow exit left
+            // unconnected, both end the ordinary way: with the best address.
+            var flow = request.Flow != null && EmailEnrichmentFlows.Validate(request.Flow).Count == 0
+                ? request.Flow
+                : null;
+
+            var endedWithNoEmail = false;
+
+            if (flow == null)
+            {
+                // One pass, in the preset's order.
+                foreach (var stageKey in stages)
+                    await RunStageAsync(stageKey, stages, skipWhenSettled: true);
+            }
+            else
+            {
+                // Follow the arrows: each stage's found / not found picks the
+                // next box. The flow was checked for loops, and the step limit
+                // is only a second guard against a flow that got past that.
+                context.FlowMode = true;
+                diagnostics.FlowPath = new List<string>();
+
+                var byId = flow.Nodes
+                    .GroupBy(node => node.Id)
+                    .ToDictionary(group => group.Key, group => group.First());
+
+                var ranSoFar = new List<string>();
+                var currentId = flow.Start;
+
+                for (var step = 0; step < EmailEnrichmentFlows.MaxNodes && currentId != null; step++)
+                {
+                    if (!byId.TryGetValue(currentId, out var node))
+                        break;
+
+                    if (node.Type == EmailFlowNodeTypes.EndFound)
+                    {
+                        diagnostics.FlowPath.Add("end: use this address");
+                        currentId = null;
+                        break;
+                    }
+
+                    if (node.Type == EmailFlowNodeTypes.EndNone)
+                    {
+                        diagnostics.FlowPath.Add("end: no email found");
+                        endedWithNoEmail = true;
+                        currentId = null;
+                        break;
+                    }
+
+                    var stageKey = node.Stage ?? "";
+                    ranSoFar.Add(stageKey);
+
+                    var found = await RunStageAsync(stageKey, ranSoFar, skipWhenSettled: false);
+
+                    diagnostics.FlowPath.Add(TraceNameOf(stageKey) + ": " + (found ? "yes" : "no"));
+
+                    currentId = found ? node.OnYes : node.OnNo;
+
+                    if (string.IsNullOrEmpty(currentId))
+                        diagnostics.FlowPath.Add("end: exit not connected, used the best address so far");
                 }
             }
 
             // ------------------------------------------------------- the answer
-            var winner = context.Best;
+            // The "No email found" ending discards whatever the path picked up
+            // on the way - an address verification turned down, say - and
+            // charges nothing.
+            var discarded = endedWithNoEmail ? context.Best : null;
+            var winner = endedWithNoEmail ? null : context.Best;
 
             // Nothing found at all. The verification stage may still have had
             // something to say — about the address already on the contact — and
@@ -452,7 +559,15 @@
                     context.Verification is { Checked: false, Address: null };
 
                 var failureStatus =
-                    verifiedOnFile
+                    discarded != null
+                        ? "This preset's flow ended at \"No email found\", so " + discarded.Email +
+                          " was not used" +
+                          (context.Verification is { Checked: true } discardedVerdict &&
+                           SameAddress(discardedVerdict.Address, discarded.Email)
+                              ? ": " + discardedVerdict.Summary
+                              : ".") +
+                          " No credit was deducted."
+                    : verifiedOnFile
                         ? "No new address was found. The address already on this contact was " +
                           "checked — " + context.Verification!.Summary + " No credit was deducted."
                     : nothingToVerify
@@ -467,7 +582,9 @@
                 return Finish(
                     UnlockEmailResult.Failed(request.ContactID, failureStatus),
                     "none",
-                    verifiedOnFile
+                    discarded != null
+                        ? "The flow reached its No email found ending, so the address it held was dropped."
+                    : verifiedOnFile
                         ? "No stage produced an address, so verification fell back to the one on file."
                         : "Every stage this preset runs was asked and none had an address.");
             }
@@ -516,6 +633,8 @@
                 return Finish(noCredit, winner.TraceName,
                     "An address was found but the credit could not be deducted.");
             }
+
+            await LearnFromWinnerAsync(context, winner, cancellationToken);
 
             var status = DescribeSuccess(winner, repeatedRejected);
 
@@ -640,6 +759,10 @@
 
                 EmailEnrichmentStages.PrimarySources =>
                     "Verified email found in primary sources and one credit deducted.",
+
+                EmailEnrichmentStages.KnownPattern =>
+                    "Email built from the format already confirmed at this company, " +
+                    "and one credit deducted.",
 
                 _ =>
                     "Email found in " + stage +
@@ -773,7 +896,8 @@
         /// </summary>
         private async Task RunOnlineSourcesStageAsync(
             EmailSearchContext context,
-            Action<string, string, string, long> stage)
+            Action<string, string, string, long> stage,
+            CancellationToken cancellationToken)
         {
             var request = context.Request;
 
@@ -856,6 +980,8 @@
 
                 return;
             }
+
+            await LearnFromAiPatternBlockAsync(context, aiSearch, cancellationToken);
 
             // On a forced refresh the cached address is the one the caller is
             // telling us is wrong, so it sorts last - it is still kept, because
@@ -1032,7 +1158,9 @@
             Action<string, string, string, long> stage,
             CancellationToken cancellationToken)
         {
-            var candidate = context.Best;
+            // In a flow the box checks what its own path just found; in a list
+            // it checks the best answer so far, as it always has.
+            var candidate = context.FlowMode ? context.LatestUnverified : context.Best;
             var onFile = context.Request.Email?.Trim();
 
             var subject = candidate?.Email
@@ -1165,6 +1293,315 @@
             {
                 candidate.Confidence = score;
                 candidate.Verified = true;
+            }
+
+            await LearnFromVerdictAsync(context, subject, lookup, cancellationToken);
+        }
+
+        // ------------------------------------------------------ known pattern
+
+        /// <summary>What the pattern stage is told about this person and their employer.</summary>
+        private static EmailPatternLookup PatternLookupFor(EmailSearchContext context)
+        {
+            var request = context.Request;
+
+            return new EmailPatternLookup
+            {
+                FirstName = request.FirstName,
+                LastName = request.LastName,
+                FullName = request.Name,
+                CompanyName = request.CompanyName,
+                CompanyLinkedInUrl = request.CompanyLinkedInUrl,
+                Domain = request.Domain,
+                CompanyUrl = request.CompanyUrl,
+
+                // Whatever an earlier stage learned about the website; empty
+                // when this stage runs first, which is where it is meant to.
+                AiWebsite = context.Company?.Website,
+                ContactEmail = request.Email,
+                Location = request.Location,
+                RejectedEmail = context.RejectedEmail
+            };
+        }
+
+        /// <summary>
+        /// The known email pattern: the address built from the format already
+        /// confirmed at this person's company, at no cost.
+        ///
+        /// It is offered below the settle threshold on purpose, whatever the
+        /// evidence says. Verification is a separate stage, and the preset's
+        /// order is what makes a guess safe: with email verification straight
+        /// after this stage, a mailbox the verifier confirms becomes a 98% answer
+        /// and every paid stage behind it is skipped; one it rejects drops away
+        /// and the paid stages run as before. Without a verifier after it, the
+        /// guess can never stop a paid lookup — at most it is what the contact
+        /// gets when every paid stage finds nothing.
+        /// </summary>
+        private async Task RunKnownPatternStageAsync(
+            EmailSearchContext context,
+            Action<string, string, string, long> stage,
+            CancellationToken cancellationToken)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            EmailPatternResolution resolution;
+
+            try
+            {
+                resolution = await _patterns.ResolveAsync(PatternLookupFor(context), cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // A pattern lookup is a free shortcut; failing it must never
+                // cost the contact the paid stages behind it.
+                stage("pattern", "error", "The pattern lookup failed: " + ex.Message, timer.ElapsedMilliseconds);
+                return;
+            }
+
+            timer.Stop();
+            context.Diagnostics.Pattern = resolution;
+
+            if (!resolution.HasAnswer)
+            {
+                stage("pattern", "miss", resolution.Reason, timer.ElapsedMilliseconds);
+                return;
+            }
+
+            stage("pattern", "hit",
+                "Built " + resolution.Email + " from the format " + resolution.Template + " at " +
+                resolution.Domain + " (" + resolution.Tier + " evidence). " + resolution.Reason +
+                " Offered at " + resolution.Confidence + "%, below the " + context.Threshold +
+                "% threshold, so only a verification after this stage can make it the answer.",
+                timer.ElapsedMilliseconds);
+
+            context.Offer(
+                resolution.Email, resolution.Confidence, EmailEnrichmentStages.KnownPattern, "pattern",
+                selfScored: true);
+        }
+
+        /// <summary>
+        /// Teaches the pattern tables what this run proved, once its answer has
+        /// been paid for.
+        ///
+        /// A verified-deliverable address is evidence whichever stage found it.
+        /// An unverified one counts at the weight of the stage that found it —
+        /// Prospeo only returns verified addresses, Hunter brings its own score,
+        /// the AI's pick is a researched guess. A pattern stage answer that was
+        /// not verified teaches nothing: learning from our own guesses is how
+        /// one lucky guess would turn into several confirmations. The 30-day
+        /// cache teaches nothing new either; it was learned when first found.
+        ///
+        /// Every answer, whatever its source, is also queued to be judged later
+        /// by what happens when the client mails it.
+        /// </summary>
+        private async Task LearnFromWinnerAsync(
+            EmailSearchContext context,
+            EmailCandidate winner,
+            CancellationToken cancellationToken)
+        {
+            if (winner.StageKey == EmailEnrichmentStages.RecentlyFound)
+                return;
+
+            var request = context.Request;
+
+            var verifiedDeliverable =
+                winner.Verified &&
+                context.Verification is { Checked: true, Verdict: "deliverable" } verdict &&
+                SameAddress(verdict.Address, winner.Email);
+
+            string? source = null;
+            byte? weight = null;
+
+            switch (winner.StageKey)
+            {
+                case EmailEnrichmentStages.PrimarySources:
+                    source = EmailPatternSources.Prospeo;
+                    break;
+
+                case EmailEnrichmentStages.HigherSources when !winner.Verified && winner.Confidence >= context.Threshold:
+                    source = EmailPatternSources.Hunter;
+                    weight = (byte)Math.Clamp(winner.Confidence, 0, 100);
+                    break;
+
+                case EmailEnrichmentStages.OnlineSources when !winner.Verified:
+                    source = EmailPatternSources.AiExample;
+                    break;
+            }
+
+            if (verifiedDeliverable && source != EmailPatternSources.Prospeo)
+            {
+                source = EmailPatternSources.ZeroBounce;
+                weight = null;
+            }
+
+            if (source != null)
+            {
+                await _patterns.LearnAsync(new EmailPatternEvidence
+                {
+                    Email = winner.Email,
+                    FirstName = request.FirstName,
+                    LastName = request.LastName,
+                    FullName = request.Name,
+                    Location = request.Location,
+                    CompanyName = request.CompanyName,
+                    CompanyLinkedInUrl = request.CompanyLinkedInUrl,
+                    Website = context.Company?.Website ?? request.CompanyUrl,
+                    Source = source,
+                    Weight = weight
+                }, cancellationToken);
+            }
+
+            await _patterns.AddPendingAsync(
+                request.ClientID, request.ContactID, winner.Email, winner.TraceName, request.Location,
+                cancellationToken);
+        }
+
+        /// <summary>
+        /// What a verification taught us beyond the address itself: whether the
+        /// domain accepts everything (which decides how much a delivery there
+        /// is worth), who hosts its mail, and — when the mailbox does not exist
+        /// — that this address is wrong and must never be built again.
+        /// </summary>
+        private async Task LearnFromVerdictAsync(
+            EmailSearchContext context,
+            string subject,
+            ZeroBounceLookupResult lookup,
+            CancellationToken cancellationToken)
+        {
+            if (!lookup.Answered)
+                return;
+
+            var status = (lookup.Status ?? "").Trim().ToLowerInvariant();
+
+            var catchAll = lookup.CatchAllDomain ??
+                (status is "catch-all" or "catchall" ? true
+                 : status == "valid" ? false
+                 : (bool?)null);
+
+            await _patterns.NoteDomainFactsAsync(subject, catchAll, lookup.SmtpProvider, cancellationToken);
+
+            var mailboxMissing =
+                status == "invalid" &&
+                string.Equals(lookup.SubStatus?.Trim(), "mailbox_not_found", StringComparison.OrdinalIgnoreCase);
+
+            if (!mailboxMissing)
+                return;
+
+            var request = context.Request;
+
+            await _patterns.LearnAsync(new EmailPatternEvidence
+            {
+                Email = subject,
+                FirstName = request.FirstName,
+                LastName = request.LastName,
+                FullName = request.Name,
+                Location = request.Location,
+                CompanyName = request.CompanyName,
+                CompanyLinkedInUrl = request.CompanyLinkedInUrl,
+                Website = context.Company?.Website ?? request.CompanyUrl,
+                Source = EmailPatternSources.ZeroBounce,
+                Weight = EmailPatternSources.ZeroBounceInvalid,
+                Confirmed = false,
+                Reason = "The verifier found no such mailbox."
+            }, cancellationToken);
+        }
+
+        /// <summary>
+        /// The "email_pattern" block the email research prompt asks for:
+        /// <code>
+        /// "email_pattern": {
+        ///   "mail_domain": "acme.in",
+        ///   "pattern": "{first}.{last}",
+        ///   "examples": [ { "name": "Rahul Mehta", "email": "rahul.mehta@acme.in", "source_url": "..." } ],
+        ///   "confidence": 70
+        /// }
+        /// </code>
+        ///
+        /// A model asked for a format will happily invent one, so the block is
+        /// read sceptically. The examples are the useful part: each is a real
+        /// person's address the model says it saw, and our own Detect reads its
+        /// format from the name — the model's opinion of the format plays no
+        /// part. The bare claim is only stored when an example or the address
+        /// it found for this contact actually follows it, and even then at a
+        /// weight that can reorder the formats tried but never make one trusted.
+        /// </summary>
+        private async Task LearnFromAiPatternBlockAsync(
+            EmailSearchContext context,
+            AiEmailSearchOutcome aiSearch,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                if (ExtractJsonObject(aiSearch.SearchResult?.Content ?? "")?["email_pattern"] is not JObject block)
+                    return;
+
+                var request = context.Request;
+                var claimed = EmailPatternTemplates.NormaliseTemplate(Text(block["pattern"]));
+                var mailDomain = DomainNames.NormaliseDomain(Text(block["mail_domain"]) ?? Text(block["domain"]));
+                var agreed = false;
+
+                if (block["examples"] is JArray examples)
+                {
+                    foreach (var example in examples.OfType<JObject>().Take(10))
+                    {
+                        var email = Text(example["email"]);
+                        var exampleName = Text(example["name"]);
+
+                        if (email == null || exampleName == null || !System.Net.Mail.MailAddress.TryCreate(email, out _))
+                            continue;
+
+                        var person = PersonNameNormaliser.Parse(null, null, exampleName);
+
+                        if (person == null)
+                            continue;
+
+                        var detected = EmailPatternTemplates.Detect(person, DomainNames.LocalPartOf(email));
+
+                        if (detected.Count == 0)
+                            continue;
+
+                        if (claimed != null && detected.Contains(claimed))
+                            agreed = true;
+
+                        await _patterns.LearnAsync(new EmailPatternEvidence
+                        {
+                            Email = email,
+                            FullName = exampleName,
+                            CompanyName = request.CompanyName,
+                            CompanyLinkedInUrl = request.CompanyLinkedInUrl,
+                            Website = aiSearch.Company?.Website ?? request.CompanyUrl,
+                            Source = EmailPatternSources.AiExample
+                        }, cancellationToken);
+                    }
+                }
+
+                if (!agreed && claimed != null)
+                {
+                    var self = PersonNameNormaliser.Parse(request.FirstName, request.LastName, request.Name);
+
+                    agreed = self != null && aiSearch.Results
+                        .OfType<JObject>()
+                        .Select(item => item["email"]?.Value<string>())
+                        .Any(email => EmailPatternTemplates.Detect(self, DomainNames.LocalPartOf(email)).Contains(claimed));
+                }
+
+                if (agreed && claimed != null && mailDomain != null)
+                    await _patterns.LearnClaimAsync(mailDomain, claimed, request.Location, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // The block is a bonus; a malformed one must not touch the search.
+                System.Diagnostics.Debug.WriteLine("Ignoring an unreadable email_pattern block: " + ex.Message);
+            }
+
+            static string? Text(JToken? token)
+            {
+                var text = token == null || token.Type == JTokenType.Null ? null : token.ToString().Trim();
+
+                return string.IsNullOrWhiteSpace(text) ||
+                       text.Equals("null", StringComparison.OrdinalIgnoreCase) ||
+                       text.Equals(FindEmailPrompt.MissingValue, StringComparison.OrdinalIgnoreCase)
+                    ? null
+                    : text;
             }
         }
 

@@ -19,14 +19,16 @@ public class InboxEmailSyncService : IInboxEmailSyncService
     private readonly EmailSendingHelper _emailSending;
     private readonly IInboxRepository _inboxRepository;
     private readonly ContactRepository _contact;
+    private readonly IEmailPatternService _patterns;
 
 
-    public InboxEmailSyncService(AppDbContext context, EmailSendingHelper emailSending, IInboxRepository inboxRepository, ContactRepository contact)
+    public InboxEmailSyncService(AppDbContext context, EmailSendingHelper emailSending, IInboxRepository inboxRepository, ContactRepository contact, IEmailPatternService patterns)
     {
         _context = context;
         _emailSending = emailSending;
         _inboxRepository = inboxRepository;
         _contact = contact;
+        _patterns = patterns;
     }
 
     private string NormalizeMessageId(string value)
@@ -2797,6 +2799,16 @@ public class InboxEmailSyncService : IInboxEmailSyncService
         await _context.SaveChangesAsync();
 
         Console.WriteLine("💾 Bounce saved");
+
+        // An unknown-mailbox bounce is the strongest evidence there is that
+        // an address was built wrong. The pattern service ignores every other
+        // kind of bounce, and never throws.
+        await _patterns.LearnFromBounceAsync(
+            bounceEntity.RecipientEmail,
+            bounceEntity.StatusCode,
+            bounceEntity.BounceType,
+            bouncedSent?.ContactId,
+            bouncedSent?.EmailRecipientName);
 
         return true;
     }

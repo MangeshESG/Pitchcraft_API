@@ -1,4 +1,4 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿﻿using Microsoft.EntityFrameworkCore;
 using PitchGenApi.Database;
 using PitchGenApi.Interfaces;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -222,6 +222,10 @@ builder.Services.AddScoped<IExtensionRepository, ExtensionRepository>();
 builder.Services.AddScoped<IUnsubscribeRepository, UnsubscribeRepository>();
 
 builder.Services.AddScoped<IEmailUnlockService, EmailUnlockService>();
+
+// The known email pattern stage's memory. Its tables must exist before this
+// is deployed (DDL in the feature doc).
+builder.Services.AddScoped<IEmailPatternService, EmailPatternService>();
 // No typed HttpClient: the profile summary now goes through IPitchService /
 // DeepSeekPitchService instead of calling OpenAI directly.
 builder.Services.AddScoped<IExtensionProfileService, ExtensionProfileService>();

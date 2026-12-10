@@ -1,4 +1,4 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿﻿using Microsoft.EntityFrameworkCore;
 using PitchGenApi.Model;
 using PitchGenApi.Models;
 
@@ -101,6 +101,14 @@ namespace PitchGenApi.Database
         public DbSet<ContactValidationJob> contact_validation_jobs { get; set; }
         public DbSet<ContactValidationJobItem> contact_validation_job_items { get; set; }
         public DbSet<CompanyIntelligence> company_intelligence { get; set; }
+
+        // The known email pattern stage. Global tables, created by hand.
+        public DbSet<EmailPatternCompany> email_pattern_companies { get; set; }
+        public DbSet<EmailPatternDomain> email_pattern_domains { get; set; }
+        public DbSet<EmailDomainLink> email_domain_links { get; set; }
+        public DbSet<EmailPatternObservation> email_pattern_observations { get; set; }
+        public DbSet<EmailPatternExclusion> email_pattern_exclusions { get; set; }
+        public DbSet<EmailPatternPending> email_pattern_pending { get; set; }
         public DbSet<UnsubscribeTokens> UnsubscribeTokens { get; set; }
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -288,6 +296,7 @@ namespace PitchGenApi.Database
                 entity.ToTable("email_enrichment_presets");
                 entity.HasKey(e => e.Id);
                 entity.Ignore(e => e.Stages);
+                entity.Ignore(e => e.Flow);
                 entity.HasIndex(e => new { e.ClientId, e.Name }).IsUnique();
 
                 entity.HasIndex(e => e.ClientId)
@@ -359,6 +368,28 @@ namespace PitchGenApi.Database
                       .HasFilter("[domain] IS NOT NULL");
 
                 entity.HasIndex(e => new { e.ClientId, e.CompanyNameNormalised });
+            });
+
+            modelBuilder.Entity<EmailPatternDomain>(entity =>
+            {
+                entity.HasIndex(e => e.Domain).IsUnique();
+                entity.HasIndex(e => e.CompanyId);
+            });
+
+            modelBuilder.Entity<EmailDomainLink>(entity =>
+            {
+                entity.HasIndex(e => new { e.WebsiteDomain, e.MailDomainId }).IsUnique();
+            });
+
+            modelBuilder.Entity<EmailPatternObservation>(entity =>
+            {
+                entity.HasIndex(e => new { e.DomainId, e.EmailHash, e.Outcome, e.Source }).IsUnique();
+                entity.HasIndex(e => new { e.DomainId, e.Outcome, e.ObservedAt });
+            });
+
+            modelBuilder.Entity<EmailPatternExclusion>(entity =>
+            {
+                entity.HasIndex(e => new { e.DomainId, e.EmailHash }).IsUnique();
             });
 
             base.OnModelCreating(modelBuilder);

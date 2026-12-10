@@ -127,6 +127,13 @@
         public List<string> Stages { get; set; } = new();
 
         /// <summary>
+        /// The preset's branching flow, when it has one. Only read by the
+        /// email check. When sent, the run follows it and <see cref="Stages"/>
+        /// is worked out from it.
+        /// </summary>
+        public PitchGenApi.Model.EmailEnrichmentFlow? Flow { get; set; }
+
+        /// <summary>
         /// What the user wants done, in their own words. Optional - the saved
         /// prompt already says how to behave; this says what to look for.
         /// </summary>

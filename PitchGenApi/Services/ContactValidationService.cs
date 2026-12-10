@@ -310,6 +310,18 @@
 
             var checkType = ValidationCheckTypes.Normalize(request.CheckType);
 
+            // Only an email run follows a flow, and only one that would run:
+            // a broken flow is refused here rather than failing every contact.
+            var runFlow = checkType == ValidationCheckTypes.EmailVerification ? request.Flow : null;
+
+            if (runFlow != null)
+            {
+                var flowErrors = EmailEnrichmentFlows.Validate(runFlow);
+
+                if (flowErrors.Count > 0)
+                    throw new InvalidOperationException("This preset's flow cannot run, so nothing was charged: " + string.Join(" ", flowErrors));
+            }
+
             var contactIds = (request.ContactIds ?? new List<int>())
                 .Where(id => id > 0)
                 .Distinct()
@@ -457,8 +469,14 @@
                 // Left null for every other check, which has no stages.
                 StagesJson = checkType == ValidationCheckTypes.EmailVerification
                     ? System.Text.Json.JsonSerializer.Serialize(
-                        EmailEnrichmentStages.Normalize(request.Stages))
+                        runFlow != null
+                            ? EmailEnrichmentFlows.StageKeys(runFlow)
+                            : EmailEnrichmentStages.Normalize(request.Stages))
                     : null,
+
+                // A flow preset is copied whole, so the run follows the same
+                // branches the editor drew even if the preset changes later.
+                FlowJson = runFlow != null ? EmailEnrichmentFlows.Serialize(runFlow) : null,
 
                 Instructions = instructions,
                 // Only the enhancement check writes to columns the user picked,
@@ -3124,6 +3142,12 @@
                 Location = contact.country_or_address,
                 CompanyUrl = contact.website,
 
+                // For the known email pattern stage, which needs to know which
+                // word is the surname and which company this is.
+                FirstName = contact.first_name,
+                LastName = contact.last_name,
+                CompanyLinkedInUrl = contact.CompanyLinkedInURL,
+
                 // Only the verification stage reads this, and only when no
                 // stage in front of it found anything: with the pipeline
                 // reorderable a preset can put verification first, and then the
@@ -3133,7 +3157,11 @@
                 // What the preset chose, in the order it chose. A run queued
                 // before presets existed has none saved and gets every stage in
                 // its default order, which is what it ran.
-                Stages = job.Stages
+                Stages = job.Stages,
+
+                // A flow preset's branches. Null for a list preset, which then
+                // runs the stage list above exactly as before.
+                Flow = job.Flow
             };
 
             string? failure = null;

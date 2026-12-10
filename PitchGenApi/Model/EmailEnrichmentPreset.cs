@@ -89,6 +89,27 @@ namespace PitchGenApi.Model
         [MaxLength(400)]
         public string StagesJson { get; set; } = "[]";
 
+        /// <summary>
+        /// The preset drawn as a branching flow, as the JSON of
+        /// <see cref="EmailEnrichmentFlow"/>. Null for a preset that is still
+        /// a plain list, which runs <see cref="Stages"/> in order the way it
+        /// always has. When set, the run follows the flow and
+        /// <see cref="Stages"/> holds the stages the flow uses, for display.
+        ///
+        /// Added by hand in SSMS:
+        ///   ALTER TABLE dbo.email_enrichment_presets ADD flow_json NVARCHAR(MAX) NULL;
+        /// </summary>
+        [Column("flow_json")]
+        public string? FlowJson { get; set; }
+
+        /// <summary>The flow, or null when this preset is a plain list or the JSON cannot be read.</summary>
+        [NotMapped]
+        public EmailEnrichmentFlow? Flow
+        {
+            get => EmailEnrichmentFlows.Parse(FlowJson);
+            set => FlowJson = value == null ? null : EmailEnrichmentFlows.Serialize(value);
+        }
+
         [Column("is_default")]
         public bool IsDefault { get; set; }
 

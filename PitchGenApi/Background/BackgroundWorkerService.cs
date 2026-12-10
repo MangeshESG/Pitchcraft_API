@@ -1,4 +1,4 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿﻿using Microsoft.EntityFrameworkCore;
 using PitchGenApi.Background;
 using PitchGenApi.Database;
 using PitchGenApi.Interfaces;
@@ -54,6 +54,7 @@ public class BackgroundWorkerService : BackgroundService
             loops.Add(Supervise("InboxEmailSync", RunInboxEmailSync, stoppingToken));
             loops.Add(Supervise("GmailInboxSync", RunGmailInboxSync, stoppingToken));
             loops.Add(Supervise("OutlookInboxSync", RunOutlookInboxSync, stoppingToken));
+            loops.Add(Supervise("EmailPatternJobs", RunEmailPatternJobs, stoppingToken));
         }
         else
         {
@@ -354,6 +355,46 @@ public class BackgroundWorkerService : BackgroundService
             }
 
             await Task.Delay(TimeSpan.FromSeconds(20), stoppingToken);
+        }
+    }
+
+    /// <summary>
+    /// The known email pattern stage's daily work: resolve the addresses the
+    /// unlock handed out (delivered, replied, bounced), learn from the last
+    /// fortnight's sends and replies, and look up mail servers for new domains.
+    ///
+    /// Safe on several servers at once: a pending row is claimed by an UPDATE
+    /// that only succeeds while it is open, and every observation insert is
+    /// guarded by a unique index, so a second server repeating the work adds
+    /// nothing.
+    /// </summary>
+    private async Task RunEmailPatternJobs(CancellationToken stoppingToken)
+    {
+        Console.WriteLine("✅ EmailPatternJobs started...");
+
+        // Let the API finish starting before the first pass.
+        await Task.Delay(TimeSpan.FromMinutes(2), stoppingToken);
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                using var scope = _serviceProvider.CreateScope();
+                var patterns = scope.ServiceProvider.GetRequiredService<IEmailPatternService>();
+
+                var report = await patterns.RunOutcomeJobAsync(stoppingToken);
+                var mx = await patterns.RefreshMxAsync(500, stoppingToken);
+
+                Console.WriteLine(
+                    $"✅ EmailPatternJobs: examined {report.Examined}, resolved {report.Resolved}, " +
+                    $"learned {report.Learned}, MX refreshed for {mx} domains.");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Console.WriteLine($"❌ Error in EmailPatternJobs: {ex.Message}");
+            }
+
+            await Task.Delay(TimeSpan.FromHours(24), stoppingToken);
         }
     }
 

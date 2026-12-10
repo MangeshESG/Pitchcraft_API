@@ -20,6 +20,12 @@ namespace PitchGenApi.Model.DTOs
         /// <summary>Plain-language reason this mode was the one that ran.</summary>
         public string ModeReason { get; set; } = "";
 
+        /// <summary>
+        /// For a flow preset: each step the search took, as "stage: yes/no",
+        /// then the ending it reached. Null when the preset is a plain list.
+        /// </summary>
+        public List<string>? FlowPath { get; set; }
+
         /// <summary>Every mode tried, in order, with the outcome of each.</summary>
         public List<UnlockStageDiagnostics> Stages { get; set; } = new();
 
@@ -39,6 +45,13 @@ namespace PitchGenApi.Model.DTOs
         /// for it to look at.
         /// </summary>
         public UnlockZeroBounceDiagnostics? ZeroBounce { get; set; }
+
+        /// <summary>
+        /// The known email pattern stage: which mail domain it looked at and
+        /// why, the evidence score of each format there, and the address it
+        /// built. Null when the stage did not run.
+        /// </summary>
+        public PitchGenApi.Interfaces.EmailPatternResolution? Pattern { get; set; }
 
         public int ElapsedMs { get; set; }
     }

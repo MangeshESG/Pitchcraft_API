@@ -39,6 +39,9 @@ namespace PitchGenApi.Controllers
             public bool IsSystem { get; set; }
             public bool IsDefault { get; set; }
             public List<string> Stages { get; set; } = new();
+
+            /// <summary>The branching flow, or null for a plain list preset.</summary>
+            public EmailEnrichmentFlow? Flow { get; set; }
         }
 
         public sealed class SaveEmailPresetDto
@@ -52,6 +55,13 @@ namespace PitchGenApi.Controllers
             /// <summary>The stages to run, in the order to run them.</summary>
             public List<string> Stages { get; set; } = new();
 
+            /// <summary>
+            /// The preset as a branching flow. When sent, it is what the run
+            /// follows and <see cref="Stages"/> is worked out from it; when
+            /// null the preset is a plain list and any flow it had is dropped.
+            /// </summary>
+            public EmailEnrichmentFlow? Flow { get; set; }
+
             public string? UpdatedBy { get; set; }
         }
 
@@ -63,7 +73,8 @@ namespace PitchGenApi.Controllers
             Description = preset.Description,
             IsSystem = preset.IsSystem,
             IsDefault = preset.IsDefault,
-            Stages = preset.Stages
+            Stages = preset.Stages,
+            Flow = preset.Flow
         };
 
         /// <summary>
@@ -150,6 +161,28 @@ namespace PitchGenApi.Controllers
             // pipeline. Unknown keys and duplicates are dropped.
             var stages = EmailEnrichmentStages.Normalize(dto.Stages);
 
+            // A flow, when sent, is the preset: it is checked here so a broken
+            // drawing is refused with a reason instead of failing every
+            // contact of the next run. Its stage list is derived from it, so
+            // the two can never disagree.
+            if (dto.Flow != null)
+            {
+                var flowErrors = EmailEnrichmentFlows.Validate(dto.Flow);
+
+                if (flowErrors.Count > 0)
+                {
+                    return BadRequest(new
+                    {
+                        success = false,
+                        message = string.Join(" ", flowErrors),
+                        errors = flowErrors
+                    });
+                }
+
+                stages = EmailEnrichmentFlows.StageKeys(dto.Flow);
+                dto.Stages = stages;
+            }
+
             // Normalize turns an empty selection into every stage, which is
             // right for reading a stored row and wrong for saving one: a user
             // who ticked nothing meant nothing, and should be told rather than
@@ -209,6 +242,7 @@ namespace PitchGenApi.Controllers
                 preset.Name = name;
                 preset.Description = string.IsNullOrWhiteSpace(description) ? null : description;
                 preset.Stages = stages;
+                preset.Flow = dto.Flow;
                 preset.UpdatedAt = DateTime.UtcNow;
                 preset.UpdatedBy = dto.UpdatedBy;
 
@@ -227,6 +261,7 @@ namespace PitchGenApi.Controllers
                     Name = name,
                     Description = string.IsNullOrWhiteSpace(description) ? null : description,
                     Stages = stages,
+                    Flow = dto.Flow,
                     CreatedAt = DateTime.UtcNow,
                     UpdatedBy = dto.UpdatedBy
                 };

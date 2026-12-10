@@ -83,6 +83,18 @@
         /// <summary>An address already found for this LinkedIn URL in the last 30 days.</summary>
         public const string RecentlyFound = "recently_found";
 
+        /// <summary>
+        /// The known email pattern: builds the address from the format already
+        /// confirmed at this company's mail domain. Free to run.
+        ///
+        /// It never settles a search by itself — it offers its address below
+        /// the threshold, so only a verification stage placed after it can turn
+        /// the guess into an answer. A preset that wants the saving runs
+        /// email verification straight after this; one that does not still
+        /// gets the guess as a fallback if every paid stage comes up empty.
+        /// </summary>
+        public const string KnownPattern = "known_pattern";
+
         /// <summary>Prospeo: the paid, verified-address source.</summary>
         public const string PrimarySources = "primary_sources";
 
@@ -122,6 +134,16 @@
                 NeedsEmail: false,
                 SentenceName: "recently found email",
                 TraceName: "cache"),
+
+            new EmailStageDefinition(
+                KnownPattern,
+                "Known email pattern",
+                "Builds the address from the email format already confirmed at this company. Costs nothing. Put Email verification straight after it so a verified address can stop the search before the paid stages run.",
+                EmailStageKind.Finder,
+                NeedsLinkedInUrl: false,
+                NeedsEmail: false,
+                SentenceName: "known email pattern",
+                TraceName: "pattern"),
 
             new EmailStageDefinition(
                 PrimarySources,

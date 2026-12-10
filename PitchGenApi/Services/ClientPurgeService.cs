@@ -28,6 +28,7 @@ internal static class ClientPurgeService
         ("DomainEmailVerification", "ClientId"),
         ("DomainVerification", "ClientId"),
         ("EmailBounces", "ClientId"),
+        ("email_pattern_pending", "client_id"),
         ("EmailLogs", "ClientId"),
         ("EmailOAuthTokens", "ClientId"),
         ("EmailReplies", "ClientId"),

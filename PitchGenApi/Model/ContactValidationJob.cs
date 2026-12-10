@@ -71,6 +71,17 @@ namespace PitchGenApi.Model
         public string? StagesJson { get; set; }
 
         /// <summary>
+        /// The preset's branching flow, copied onto the run for the same
+        /// reason as <see cref="StagesJson"/>. Null for a list preset and for
+        /// every other check.
+        ///
+        /// Added by hand in SSMS:
+        ///   ALTER TABLE dbo.contact_validation_jobs ADD flow_json NVARCHAR(MAX) NULL;
+        /// </summary>
+        [Column("flow_json")]
+        public string? FlowJson { get; set; }
+
+        /// <summary>
         /// What each stage of an email run has done so far — how many contacts
         /// reached it, how many it found an address for, how many it passed on
         /// — as the JSON of <see cref="EmailStageProgress"/>.
@@ -80,6 +91,16 @@ namespace PitchGenApi.Model
         /// </summary>
         [Column("stage_progress_json")]
         public string? StageProgressJson { get; set; }
+
+        /// <summary>
+        /// The flow this run follows, or null when it runs its stage list.
+        /// </summary>
+        [NotMapped]
+        public EmailEnrichmentFlow? Flow
+        {
+            get => EmailEnrichmentFlows.Parse(FlowJson);
+            set => FlowJson = value == null ? null : EmailEnrichmentFlows.Serialize(value);
+        }
 
         /// <summary>
         /// The stages this run should use, in the order it should use them:

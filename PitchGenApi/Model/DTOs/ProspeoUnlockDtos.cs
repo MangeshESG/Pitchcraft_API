@@ -15,6 +15,28 @@ namespace PitchGenApi.Model.DTOs
         public string LinkedInUrl { get; set; } = string.Empty;
 
         /// <summary>
+        /// The person's first and last name as typed on the contact record.
+        ///
+        /// Only the known email pattern stage reads these. Every other stage
+        /// is happy with <see cref="Name"/>, but building an address from a
+        /// format needs to know which word is the surname, and splitting a
+        /// display name is a guess the record already answered. Null from the
+        /// extension, which then falls back to splitting Name.
+        /// </summary>
+        [JsonPropertyName("firstName")]
+        public string? FirstName { get; set; }
+
+        [JsonPropertyName("lastName")]
+        public string? LastName { get; set; }
+
+        /// <summary>
+        /// The company's LinkedIn page. The pattern stage identifies a company
+        /// by it before falling back to the name, which many employers share.
+        /// </summary>
+        [JsonPropertyName("companyLinkedInUrl")]
+        public string? CompanyLinkedInUrl { get; set; }
+
+        /// <summary>
         /// The address already on the contact, when it has one.
         ///
         /// Nothing read it until the verification stage existed: every other
@@ -53,6 +75,14 @@ namespace PitchGenApi.Model.DTOs
         /// </summary>
         [JsonPropertyName("stages")]
         public List<string>? Stages { get; set; }
+
+        /// <summary>
+        /// A branching flow to follow instead of <see cref="Stages"/>. Each
+        /// stage's found / not found outcome picks the next one. Null (what the
+        /// extension sends) means run the stage list.
+        /// </summary>
+        [JsonPropertyName("flow")]
+        public Model.EmailEnrichmentFlow? Flow { get; set; }
     }
 
     /// <summary>
