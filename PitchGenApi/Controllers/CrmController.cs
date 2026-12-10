@@ -1799,10 +1799,11 @@ namespace PitchGenApi.Controllers
                     {
                         var candidate = request.contacts[index];
                         var normalizedEmail = candidate.email?.Trim().ToLowerInvariant();
-                        var hasEmail = !string.IsNullOrWhiteSpace(normalizedEmail);
+                        var hasEmail = !string.IsNullOrWhiteSpace(normalizedEmail) &&
+                            System.Text.RegularExpressions.Regex.IsMatch(normalizedEmail, @"^[^\s@]+@[^\s@]+\.[^\s@]+$");
 
-                        // Duplicate detection only applies when an email is present.
-                        // Contacts may be imported without an email, name, or LinkedIn URL.
+                        // Only valid email addresses identify duplicate contacts. Blank or
+                        // malformed addresses do not cause an imported row to be skipped.
                         if (hasEmail && existingEmailSet.Contains(normalizedEmail!))
                         {
                             skippedContacts.Add(new
