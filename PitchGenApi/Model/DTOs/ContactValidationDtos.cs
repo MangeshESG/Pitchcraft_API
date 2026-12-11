@@ -134,6 +134,14 @@
         public PitchGenApi.Model.EmailEnrichmentFlow? Flow { get; set; }
 
         /// <summary>
+        /// The email preset the run was started with. When sent, the server
+        /// reads the preset's own flow and stages rather than trusting what
+        /// the panel happened to have loaded, so a flow preset always runs as
+        /// its saved flow.
+        /// </summary>
+        public int? EmailPresetId { get; set; }
+
+        /// <summary>
         /// What the user wants done, in their own words. Optional - the saved
         /// prompt already says how to behave; this says what to look for.
         /// </summary>
@@ -234,6 +242,9 @@
         public List<string> Stages { get; set; } = new();
         public List<EmailStageProgressDto> StageProgress { get; set; } = new();
 
+        /// <summary>True when this email run follows a preset's branching flow rather than its stage list.</summary>
+        public bool UsesFlow { get; set; }
+
         /// <summary>
         /// The four outcomes an email run is read by: an address for someone
         /// who had none, a different address for someone who had one, the
@@ -269,6 +280,15 @@
     public sealed class EmailStageProgressDto
     {
         public string Stage { get; set; } = "";
+
+        /// <summary>In a flow run, the box this row counts. Null for a list run.</summary>
+        public string? Node { get; set; }
+
+        /// <summary>
+        /// In a flow run, what leads into this box: "Start", or the numbered
+        /// boxes and exits whose arrows point here.
+        /// </summary>
+        public string? After { get; set; }
 
         /// <summary>
         /// Its 1-based position in <em>this run</em>. Presets reorder the

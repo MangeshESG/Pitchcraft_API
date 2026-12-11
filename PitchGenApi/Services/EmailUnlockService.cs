@@ -1,4 +1,4 @@
-﻿﻿namespace PitchGenApi.Services
+﻿namespace PitchGenApi.Services
 {
     using Newtonsoft.Json;
     using Newtonsoft.Json.Linq;
@@ -353,7 +353,8 @@
                     .Select(stage => new UnlockStageOutcome
                     {
                         Name = stage.Name,
-                        Outcome = stage.Outcome
+                        Outcome = stage.Outcome,
+                        Node = stage.Node
                     })
                     .ToList();
 
@@ -394,7 +395,8 @@
             // different facts, and the run's figures are counted from the
             // difference. Its outcome is read back off that entry, so "found"
             // means exactly what the trail calls a hit.
-            async Task<bool> RunStageAsync(string stageKey, List<string> ranSoFar, bool skipWhenSettled)
+            async Task<bool> RunStageAsync(
+                string stageKey, List<string> ranSoFar, bool skipWhenSettled, string? nodeId = null)
             {
                 var definition = EmailEnrichmentStages.Find(stageKey);
 
@@ -432,7 +434,9 @@
                     return false;
                 }
 
-                Beginning(stageKey);
+                // A flow run reports the box, so its progress can say which of
+                // two verification boxes a contact is sitting in.
+                Beginning(nodeId ?? stageKey);
 
                 var trailBefore = diagnostics.Stages.Count;
 
@@ -522,7 +526,12 @@
                     var stageKey = node.Stage ?? "";
                     ranSoFar.Add(stageKey);
 
-                    var found = await RunStageAsync(stageKey, ranSoFar, skipWhenSettled: false);
+                    var stepStart = diagnostics.Stages.Count;
+                    var found = await RunStageAsync(stageKey, ranSoFar, skipWhenSettled: false, nodeId: node.Id);
+
+                    // Every trail entry this box wrote is labelled with it.
+                    for (var i = stepStart; i < diagnostics.Stages.Count; i++)
+                        diagnostics.Stages[i].Node = node.Id;
 
                     diagnostics.FlowPath.Add(TraceNameOf(stageKey) + ": " + (found ? "yes" : "no"));
 

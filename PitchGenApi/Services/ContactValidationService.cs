@@ -314,6 +314,23 @@
             // a broken flow is refused here rather than failing every contact.
             var runFlow = checkType == ValidationCheckTypes.EmailVerification ? request.Flow : null;
 
+            // The preset itself is the authority when the panel names it: its
+            // saved flow (or its plain list) is what runs, whatever the panel
+            // had cached. Only a system preset or one of this client's own.
+            if (checkType == ValidationCheckTypes.EmailVerification && request.EmailPresetId is > 0)
+            {
+                var preset = await _context.email_enrichment_presets
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(p => p.Id == request.EmailPresetId &&
+                                              (p.IsSystem || p.ClientId == request.ClientId));
+
+                if (preset != null)
+                {
+                    runFlow = preset.Flow;
+                    request.Stages = preset.Stages;
+                }
+            }
+
             if (runFlow != null)
             {
                 var flowErrors = EmailEnrichmentFlows.Validate(runFlow);
@@ -3095,10 +3112,25 @@
             // otherwise a stage that emptied would keep its last count. Read
             // off the job rather than off the registry, because a preset
             // decides which stages this run has and in what order.
-            foreach (var stage in job.Stages)
+            var flow = job.Flow;
+
+            if (flow != null)
             {
-                if (byStage.ContainsKey(stage) || progress.Stages.Any(s => s.Stage == stage))
-                    progress.For(stage).InProgress = byStage.TryGetValue(stage, out var n) ? n : 0;
+                // A flow run reports where contacts are by box.
+                foreach (var node in flow.Nodes.Where(n => n.Type == EmailFlowNodeTypes.Stage))
+                {
+                    if (byStage.ContainsKey(node.Id) || progress.Stages.Any(s => s.Node == node.Id))
+                        progress.ForNode(node.Id, node.Stage ?? "").InProgress =
+                            byStage.TryGetValue(node.Id, out var n) ? n : 0;
+                }
+            }
+            else
+            {
+                foreach (var stage in job.Stages)
+                {
+                    if (byStage.ContainsKey(stage) || progress.Stages.Any(s => s.Stage == stage && s.Node == null))
+                        progress.For(stage).InProgress = byStage.TryGetValue(stage, out var n) ? n : 0;
+                }
             }
 
             WriteEmailProgress(job, progress);
@@ -3400,7 +3432,10 @@
                 if (key == null || step.Outcome == "skipped")
                     continue;
 
-                var stage = progress.For(key);
+                // A flow run counts per box: verification after the pattern
+                // and verification after the paid source are different boxes
+                // with different contacts going through them.
+                var stage = step.Node != null ? progress.ForNode(step.Node, key) : progress.For(key);
                 stage.Checked += 1;
 
                 // For a finder, "hit" is an address found and anything else is
@@ -3647,6 +3682,9 @@
 
             StageProgress = EmailProgressDtos(job),
 
+            UsesFlow = job.CheckType == ValidationCheckTypes.EmailVerification &&
+                       !string.IsNullOrWhiteSpace(job.FlowJson),
+
             NewEmailCount = ReadEmailProgress(job).NewEmails,
             UpdatedEmailCount = ReadEmailProgress(job).UpdatedEmails,
             ConfirmedEmailCount = ReadEmailProgress(job).ConfirmedEmails,
@@ -3669,12 +3707,83 @@
             job.Status == ValidationJobStatuses.Cancelled;
 
         /// <summary>The run's stage pipeline, in run order, for the panel.</summary>
+        private static List<EmailStageProgressDto> FlowProgressDtos(
+            ContactValidationJob job,
+            EmailEnrichmentFlow flow,
+            EmailRunProgress progress)
+        {
+            var byId = flow.Nodes
+                .Where(n => !string.IsNullOrEmpty(n.Id))
+                .GroupBy(n => n.Id)
+                .ToDictionary(g => g.Key, g => g.First());
+
+            // Breadth-first from Start, as the editor numbers its boxes.
+            var order = new List<EmailFlowNode>();
+            var seen = new HashSet<string>();
+            var queue = new Queue<string>();
+            if (!string.IsNullOrEmpty(flow.Start)) queue.Enqueue(flow.Start);
+
+            while (queue.Count > 0)
+            {
+                var id = queue.Dequeue();
+                if (!seen.Add(id) || !byId.TryGetValue(id, out var node)) continue;
+                if (node.Type == EmailFlowNodeTypes.Stage) order.Add(node);
+                if (!string.IsNullOrEmpty(node.OnYes)) queue.Enqueue(node.OnYes);
+                if (!string.IsNullOrEmpty(node.OnNo)) queue.Enqueue(node.OnNo);
+            }
+
+            var number = order
+                .Select((node, index) => (node.Id, Number: index + 1))
+                .ToDictionary(x => x.Id, x => x.Number);
+
+            string ExitName(EmailFlowNode node, bool yes) =>
+                EmailEnrichmentStages.IsVerifier(node.Stage)
+                    ? (yes ? "valid" : "not valid")
+                    : (yes ? "found" : "not found");
+
+            return order
+                .Select(node =>
+                {
+                    var row = progress.Stages.FirstOrDefault(s => s.Node == node.Id);
+
+                    // The boxes that lead here, by number: "after 1 · Known
+                    // email pattern (found)".
+                    var from = order
+                        .Where(p => p.OnYes == node.Id || p.OnNo == node.Id)
+                        .Select(p => number[p.Id] + " · " + EmailEnrichmentStages.LabelOf(p.Stage) +
+                                     " (" + ExitName(p, p.OnYes == node.Id) + ")")
+                        .ToList();
+
+                    return new EmailStageProgressDto
+                    {
+                        Stage = node.Stage ?? "",
+                        Node = node.Id,
+                        Number = number[node.Id],
+                        After = flow.Start == node.Id
+                            ? "Start"
+                            : from.Count > 0 ? string.Join(", ", from) : null,
+                        Kind = EmailEnrichmentStages.IsVerifier(node.Stage) ? "verifier" : "finder",
+                        Checked = row?.Checked ?? 0,
+                        Found = row?.Found ?? 0,
+                        PassedOn = row?.PassedOn ?? 0,
+                        InProgress = RunHasEnded(job) ? 0 : row?.InProgress ?? 0
+                    };
+                })
+                .ToList();
+        }
+
         private static List<EmailStageProgressDto> EmailProgressDtos(ContactValidationJob job)
         {
             if (job.CheckType != ValidationCheckTypes.EmailVerification)
                 return new List<EmailStageProgressDto>();
 
             var progress = ReadEmailProgress(job);
+
+            // A flow run: one row per box, numbered the way the editor numbers
+            // them (following the arrows from Start), each saying which box
+            // and exit leads into it.
+            if (job.Flow is { } flow)
+                return FlowProgressDtos(job, flow, progress);
 
             // Every stage the run is using, not only the ones reached so far,
             // so the pipeline is laid out from the first save rather than

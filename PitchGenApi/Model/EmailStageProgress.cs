@@ -13,6 +13,9 @@ namespace PitchGenApi.Model
         /// <summary>A key from <see cref="EmailEnrichmentStages"/>.</summary>
         public string Stage { get; set; } = "";
 
+        /// <summary>In a flow run, the box this row counts. Null for a list run.</summary>
+        public string? Node { get; set; }
+
         /// <summary>Contacts this stage was actually asked about.</summary>
         public int Checked { get; set; }
 
@@ -46,6 +49,22 @@ namespace PitchGenApi.Model
     {
         public List<EmailStageProgress> Stages { get; set; } = new();
 
+        /// <summary>
+        /// A flow run's tally for one box. Kept apart from the per-stage rows
+        /// above because one stage can be several boxes.
+        /// </summary>
+        public EmailStageProgress ForNode(string node, string stage)
+        {
+            var existing = Stages.FirstOrDefault(s => s.Node == node);
+
+            if (existing != null)
+                return existing;
+
+            var added = new EmailStageProgress { Stage = stage, Node = node };
+            Stages.Add(added);
+            return added;
+        }
+
         /// <summary>An address for a contact that had none.</summary>
         public int NewEmails { get; set; }
 
@@ -68,7 +87,7 @@ namespace PitchGenApi.Model
         /// <summary>The stage's running tally, created on first sight.</summary>
         public EmailStageProgress For(string stage)
         {
-            var existing = Stages.FirstOrDefault(s => s.Stage == stage);
+            var existing = Stages.FirstOrDefault(s => s.Stage == stage && s.Node == null);
 
             if (existing != null)
                 return existing;

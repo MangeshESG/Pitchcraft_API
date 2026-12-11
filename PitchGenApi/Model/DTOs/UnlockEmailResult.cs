@@ -8,6 +8,13 @@
     {
         public string Name { get; set; } = "";
         public string Outcome { get; set; } = "";
+
+        /// <summary>
+        /// In a flow run, the id of the box this step ran in. The same stage
+        /// can sit in several boxes (verification after each source), and the
+        /// run's progress is counted per box so it matches the drawing.
+        /// </summary>
+        public string? Node { get; set; }
     }
 
     public class UnlockEmailResult

@@ -114,6 +114,9 @@ namespace PitchGenApi.Model.DTOs
         public string Detail { get; set; } = "";
 
         public int ElapsedMs { get; set; }
+
+        /// <summary>In a flow run, the id of the box this step ran in.</summary>
+        public string? Node { get; set; }
     }
 
     public sealed class UnlockProspeoDiagnostics
