@@ -16,5 +16,7 @@
 
         public bool UseAllDataFiles { get; set; } // NEW
         public List<int>? ExcludedDataFileIds { get; set; } // optional
+        public string? SortKey { get; set; }
+        public string? SortDirection { get; set; }
     }
 }
