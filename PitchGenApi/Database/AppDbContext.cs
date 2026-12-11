@@ -8,6 +8,64 @@ namespace PitchGenApi.Database
     {
         public AppDbContext(DbContextOptions<AppDbContext> options) : base(options) { }
 
+        public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+        {
+            var clientIds = new HashSet<int>();
+            var dataFileIds = new HashSet<int>();
+            var segmentIds = new HashSet<int>();
+            var viewIds = new HashSet<int>();
+
+            foreach (var entry in ChangeTracker.Entries().Where(entry => entry.State != EntityState.Unchanged && entry.State != EntityState.Detached))
+            {
+                switch (entry.Entity)
+                {
+                    case Contact contact:
+                        if (contact.DataFileId is int dataFileId) dataFileIds.Add(dataFileId);
+                        if (entry.State == EntityState.Modified && entry.OriginalValues[nameof(Contact.DataFileId)] is int oldDataFileId)
+                            dataFileIds.Add(oldDataFileId);
+                        break;
+                    case DataFile file: clientIds.Add(file.client_id); break;
+                    case Segment segment: clientIds.Add(segment.ClientId); break;
+                    case SegmentContact member: segmentIds.Add(member.SegmentId); break;
+                    case ContactCustomFieldValue value: clientIds.Add(value.client_id); break;
+                    case CrmCustomField field: clientIds.Add(field.client_id); break;
+                    case UnsubscribedContacts unsubscribed when unsubscribed.ClientId.HasValue:
+                        clientIds.Add(unsubscribed.ClientId.Value); break;
+                    case ContactValidation validation: clientIds.Add(validation.ClientId); break;
+                    case Notes note: clientIds.Add(note.ClientId); break;
+                    case EmailLog log: clientIds.Add(log.ClientId); break;
+                    case EmailReplies reply: clientIds.Add(reply.ClientId); break;
+                    case EmailTrackingLog tracking: clientIds.Add(tracking.ClientId); break;
+                    case CrmViewDatafile source: viewIds.Add(source.view_id); break;
+                    case CrmViewSegment source: viewIds.Add(source.view_id); break;
+                    case CrmViewExcludedDatafile source: viewIds.Add(source.view_id); break;
+                }
+            }
+
+            var saved = await base.SaveChangesAsync(cancellationToken);
+            try
+            {
+                if (dataFileIds.Count > 0)
+                    clientIds.UnionWith(await data_files.AsNoTracking().Where(file => dataFileIds.Contains(file.id))
+                        .Select(file => file.client_id).ToListAsync(cancellationToken));
+                if (segmentIds.Count > 0)
+                    clientIds.UnionWith(await segments.AsNoTracking().Where(segment => segmentIds.Contains(segment.Id))
+                        .Select(segment => segment.ClientId).ToListAsync(cancellationToken));
+                if (viewIds.Count > 0)
+                    clientIds.UnionWith(await crm_views.AsNoTracking().Where(view => viewIds.Contains(view.id))
+                        .Select(view => view.client_id).ToListAsync(cancellationToken));
+
+                if (clientIds.Count > 0)
+                    await crm_views.Where(view => clientIds.Contains(view.client_id) && view.count_updated_at != null)
+                        .ExecuteUpdateAsync(update => update.SetProperty(view => view.count_updated_at, (DateTime?)null), cancellationToken);
+            }
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+            {
+                Console.WriteLine($"Could not invalidate cached view counts: {error.Message}");
+            }
+            return saved;
+        }
+
         public DbSet<tbl_clientdetails> tbl_clientdetails { get; set; }
         public DbSet<Prompt> Prompts { get; set; }
         public DbSet<PitchGendata> PitchGendata { get; set; }

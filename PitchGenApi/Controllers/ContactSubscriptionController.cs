@@ -68,6 +68,8 @@ namespace PitchGenApi.Controllers
                 // email-only records created from the contact list.
                 await _context.UnsubscribedContacts.Where(u => u.ClientId == clientId &&
                     (u.ContactId == request.ContactId || u.Email == contact.email)).ExecuteDeleteAsync();
+                await _context.crm_views.Where(view => view.client_id == clientId && view.count_updated_at != null)
+                    .ExecuteUpdateAsync(update => update.SetProperty(view => view.count_updated_at, (DateTime?)null));
             }
             else
             {
