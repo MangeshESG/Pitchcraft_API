@@ -15,6 +15,34 @@
         /// run's progress is counted per box so it matches the drawing.
         /// </summary>
         public string? Node { get; set; }
+
+        /// <summary>
+        /// Set when this step failed because of the supplier account rather
+        /// than the contact. One of StageHealthIssues.
+        /// </summary>
+        public string? Health { get; set; }
+
+        /// <summary>
+        /// The supplier behind a health error. Kept in-process for the bulk run
+        /// (which shows it to admins only) and never serialised, because this
+        /// trail goes to every caller and suppliers are named to admins only.
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string? Tool { get; set; }
+
+        /// <summary>
+        /// The verification step's reading: deliverable, risky, undeliverable,
+        /// unknown or not_checked. In-process only, for the bulk run's tally.
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string? Verdict { get; set; }
+
+        /// <summary>
+        /// What the step said about this contact. In-process only: the bulk run
+        /// keeps the latest one per box for admins to read.
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string? Detail { get; set; }
     }
 
     public class UnlockEmailResult
@@ -50,6 +78,14 @@
         /// to keep.
         /// </summary>
         public List<UnlockStageOutcome> StageTrail { get; set; } = new();
+
+        /// <summary>
+        /// One line per stage that could not run because of its supplier
+        /// account: "Please check health of Email verification", with the
+        /// supplier in brackets for an admin. Empty when every stage was fine,
+        /// and separate from "no email found", which is about the contact.
+        /// </summary>
+        public List<string> HealthWarnings { get; set; } = new();
 
         /// <summary>
         /// The address the cache held before this unlock. Set only on a forced

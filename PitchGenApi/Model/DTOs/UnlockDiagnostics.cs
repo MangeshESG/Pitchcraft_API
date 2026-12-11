@@ -117,6 +117,18 @@ namespace PitchGenApi.Model.DTOs
 
         /// <summary>In a flow run, the id of the box this step ran in.</summary>
         public string? Node { get; set; }
+
+        /// <summary>
+        /// Set on an "error" caused by the supplier account (out of credits,
+        /// bad key, rate limit...). One of StageHealthIssues.
+        /// </summary>
+        public string? Health { get; set; }
+
+        /// <summary>The supplier behind that error, e.g. "ZeroBounce".</summary>
+        public string? Tool { get; set; }
+
+        /// <summary>On a verification step: deliverable, risky, undeliverable, unknown or not_checked.</summary>
+        public string? Verdict { get; set; }
     }
 
     public sealed class UnlockProspeoDiagnostics

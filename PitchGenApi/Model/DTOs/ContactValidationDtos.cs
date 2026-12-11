@@ -246,6 +246,12 @@
         public bool UsesFlow { get; set; }
 
         /// <summary>
+        /// Stages that hit a supplier account problem during the run, one entry
+        /// per stage. Kept apart from "no email found", which is about contacts.
+        /// </summary>
+        public List<StageHealthWarningDto> HealthWarnings { get; set; } = new();
+
+        /// <summary>
         /// The four outcomes an email run is read by: an address for someone
         /// who had none, a different address for someone who had one, the
         /// address on file found again, and nobody found at all.
@@ -315,6 +321,45 @@
 
         /// <summary>Contacts sitting in this stage right now.</summary>
         public int InProgress { get; set; }
+
+        /// <summary>Contacts the stage could not check because of its supplier account.</summary>
+        public int HealthErrors { get; set; }
+
+        /// <summary>out_of_credits, invalid_key, key_or_credits, rate_limited, no_access or unavailable.</summary>
+        public string? HealthIssue { get; set; }
+
+        /// <summary>
+        /// "Please check health of Email verification", with the supplier in
+        /// brackets for an admin. Null when the stage had no account problem.
+        /// </summary>
+        public string? HealthMessage { get; set; }
+
+        /// <summary>Verification only: not-deliverable split into risky (catch-all), unknown and undeliverable.</summary>
+        public int Risky { get; set; }
+
+        public int Unknown { get; set; }
+
+        public int Undeliverable { get; set; }
+
+        /// <summary>What the latest contact through this stage got told. Admins only.</summary>
+        public string? LastDetail { get; set; }
+    }
+
+    /// <summary>One stage of a run that hit a supplier account problem.</summary>
+    public sealed class StageHealthWarningDto
+    {
+        public string Stage { get; set; } = "";
+
+        /// <summary>How many contacts it could not check.</summary>
+        public int Count { get; set; }
+
+        public string? Issue { get; set; }
+
+        /// <summary>"Please check health of …", supplier in brackets for an admin.</summary>
+        public string Message { get; set; } = "";
+
+        /// <summary>What went wrong with the account. Admins only; null for others.</summary>
+        public string? Detail { get; set; }
     }
 
     // ------------------------------------------------------------ results

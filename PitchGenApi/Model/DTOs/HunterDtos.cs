@@ -83,6 +83,13 @@ namespace PitchGenApi.Model.DTOs
         /// <summary>Why this lookup produced nothing usable, when it did not.</summary>
         public string? RejectedBecause { get; set; }
 
+        /// <summary>
+        /// Set when the supplier account, not the contact, is why nothing came
+        /// back: out of credits, bad key, rate limit, no access, service down.
+        /// One of <see cref="PitchGenApi.Model.StageHealthIssues"/>.
+        /// </summary>
+        public string? HealthIssue { get; set; }
+
         public int ElapsedMs { get; set; }
 
         /// <summary>True only when a usable address came back.</summary>

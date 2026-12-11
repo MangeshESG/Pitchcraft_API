@@ -4,6 +4,7 @@ namespace PitchGenApi.Services
     using System.Net.Http.Json;
     using System.Text.Json;
     using PitchGenApi.Interfaces;
+    using PitchGenApi.Model;
     using PitchGenApi.Model.DTOs;
 
     /// <summary>
@@ -97,13 +98,6 @@ namespace PitchGenApi.Services
                 var rawBody = await response.Content.ReadAsStringAsync(cancellationToken);
                 result.RawResponse = rawBody;
 
-                if (!response.IsSuccessStatusCode)
-                {
-                    result.RejectedBecause =
-                        $"Prospeo replied {(int)response.StatusCode} {response.StatusCode}.";
-                    return result;
-                }
-
                 ProspeoEnrichResponseDto? parsed = null;
 
                 try
@@ -112,7 +106,43 @@ namespace PitchGenApi.Services
                 }
                 catch (JsonException ex)
                 {
-                    result.RejectedBecause = "Prospeo returned unreadable JSON: " + ex.Message;
+                    if (response.IsSuccessStatusCode)
+                        result.RejectedBecause = "Prospeo returned unreadable JSON: " + ex.Message;
+                }
+
+                // Prospeo answers 400 for "nobody matched" as well as for "you
+                // are out of credits", so the status alone cannot tell a miss
+                // from a broken account: the error_code can.
+                if (!response.IsSuccessStatusCode || parsed?.Error == true)
+                {
+                    var code = parsed?.ErrorCode?.Trim().ToUpperInvariant();
+
+                    result.HealthIssue = code switch
+                    {
+                        "INSUFFICIENT_CREDITS" => StageHealthIssues.OutOfCredits,
+                        "INVALID_API_KEY" => StageHealthIssues.InvalidKey,
+                        "INTERNAL_ERROR" => StageHealthIssues.Unavailable,
+                        "NO_MATCH" or "INVALID_DATAPOINTS" or "INVALID_REQUEST" => null,
+                        _ when code?.Contains("RATE") == true => StageHealthIssues.RateLimited,
+                        _ => StageHealthIssues.FromHttpStatus(result.HttpStatus)
+                    };
+
+                    result.RejectedBecause = code switch
+                    {
+                        "NO_MATCH" => "Prospeo has no verified address for this profile.",
+                        "INVALID_DATAPOINTS" => "Prospeo could not match on the details given (check the LinkedIn URL).",
+                        _ => $"Prospeo replied {(int)response.StatusCode} {response.StatusCode}" +
+                             (string.IsNullOrWhiteSpace(code) ? "." : " (" + code + ").")
+                    };
+
+                    if (result.HealthIssue != null)
+                    {
+                        _logger.LogWarning(
+                            "Prospeo account problem: {Issue} (HTTP {Status}, {Code}).",
+                            result.HealthIssue, result.HttpStatus, code);
+                    }
+
+                    return result;
                 }
 
                 var emailResult = parsed?.Person?.Email;
@@ -147,6 +177,7 @@ namespace PitchGenApi.Services
             catch (HttpRequestException ex)
             {
                 result.RejectedBecause = "The Prospeo call failed: " + ex.Message;
+                result.HealthIssue = StageHealthIssues.Unavailable;
                 _logger.LogWarning(ex, "Prospeo enrich-person call failed.");
             }
             finally

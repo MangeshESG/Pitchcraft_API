@@ -35,6 +35,33 @@ namespace PitchGenApi.Model
         /// up, and it is zero once the run ends.
         /// </summary>
         public int InProgress { get; set; }
+
+        /// <summary>
+        /// Contacts this stage could not check because of its supplier account
+        /// (out of credits, bad key, rate limit, service down). Counted in
+        /// Checked but not in PassedOn: it says nothing about the contact.
+        /// </summary>
+        public int HealthErrors { get; set; }
+
+        /// <summary>The latest account problem seen, one of StageHealthIssues.</summary>
+        public string? HealthIssue { get; set; }
+
+        /// <summary>The supplier behind it. Stored for admins; never shown to others.</summary>
+        public string? Tool { get; set; }
+
+        /// <summary>
+        /// A verification box's "not deliverable" split by what was actually
+        /// said: risky (catch-all and the like), unknown (the mail server would
+        /// not say), undeliverable (the mailbox is not there).
+        /// </summary>
+        public int Risky { get; set; }
+
+        public int Unknown { get; set; }
+
+        public int Undeliverable { get; set; }
+
+        /// <summary>What the latest contact through here got told. For admins.</summary>
+        public string? LastDetail { get; set; }
     }
 
     /// <summary>

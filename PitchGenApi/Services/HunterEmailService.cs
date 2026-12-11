@@ -3,6 +3,7 @@ namespace PitchGenApi.Services
     using System.Diagnostics;
     using System.Text.Json;
     using PitchGenApi.Interfaces;
+    using PitchGenApi.Model;
     using PitchGenApi.Model.DTOs;
 
     /// <summary>
@@ -163,7 +164,29 @@ namespace PitchGenApi.Services
 
                 if (result.RejectedBecause == null && !response.IsSuccessStatusCode)
                 {
-                    var detail = parsed?.Errors?.FirstOrDefault()?.Details;
+                    var error = parsed?.Errors?.FirstOrDefault();
+                    var detail = error?.Details;
+
+                    // Hunter's statuses mean the account, not the person:
+                    // 401 no valid key, 403 rate limit (or a plan without
+                    // access), 429 the monthly usage limit. 451 is a person who
+                    // asked not to be processed, which is a miss, not health.
+                    result.HealthIssue = (int)response.StatusCode switch
+                    {
+                        401 => StageHealthIssues.InvalidKey,
+                        403 when error?.Id?.Contains("access") == true => StageHealthIssues.NoAccess,
+                        403 => StageHealthIssues.RateLimited,
+                        429 => StageHealthIssues.OutOfCredits,
+                        >= 500 => StageHealthIssues.Unavailable,
+                        _ => null
+                    };
+
+                    if (result.HealthIssue != null)
+                    {
+                        _logger.LogWarning(
+                            "Hunter account problem: {Issue} (HTTP {Status}, {Detail}).",
+                            result.HealthIssue, result.HttpStatus, detail);
+                    }
 
                     result.RejectedBecause =
                         $"Hunter replied {(int)response.StatusCode} {response.StatusCode}" +
@@ -202,6 +225,7 @@ namespace PitchGenApi.Services
             catch (HttpRequestException ex)
             {
                 result.RejectedBecause = "The Hunter call failed: " + ex.Message;
+                result.HealthIssue = StageHealthIssues.Unavailable;
                 _logger.LogWarning(ex, "Hunter email-finder call failed.");
             }
             finally

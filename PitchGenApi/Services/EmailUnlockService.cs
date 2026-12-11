@@ -1,4 +1,4 @@
-﻿namespace PitchGenApi.Services
+﻿﻿namespace PitchGenApi.Services
 {
     using Newtonsoft.Json;
     using Newtonsoft.Json.Linq;
@@ -354,8 +354,22 @@
                     {
                         Name = stage.Name,
                         Outcome = stage.Outcome,
-                        Node = stage.Node
+                        Node = stage.Node,
+                        Health = stage.Health,
+                        Tool = stage.Tool,
+                        Verdict = stage.Verdict,
+                        Detail = stage.Detail
                     })
+                    .ToList();
+
+                // A supplier account problem is said once per stage, in words a
+                // user can act on, with the supplier named only to an admin.
+                result.HealthWarnings = diagnostics.Stages
+                    .Where(stage => stage.Health != null)
+                    .Select(stage => (Key: EmailEnrichmentStages.FindByTraceName(stage.Name)?.Key, stage.Tool))
+                    .Where(entry => entry.Key != null)
+                    .GroupBy(entry => entry.Key)
+                    .Select(group => StageHealthIssues.Message(group.Key, group.First().Tool, isAdmin))
                     .ToList();
 
                 return result;
@@ -875,15 +889,22 @@
             {
                 // "Never asked", "asked and it errored" and "asked and it had
                 // nothing" are three different things to whoever reads the
-                // trace, so they stay three different stage outcomes.
+                // trace, so they stay three different stage outcomes. Prospeo
+                // answers "nobody matched" with a 400, so a 400 alone is a miss:
+                // only an account problem or a request that never got an
+                // answer is an error.
                 var outcome =
                     !lookup.ApiKeyConfigured ? "skipped"
-                    : lookup.HttpStatus is null or >= 400 ? "error"
+                    : lookup.HealthIssue != null ? "error"
+                    : string.IsNullOrEmpty(lookup.RequestBody) ? "skipped"
+                    : lookup.HttpStatus is null or >= 500 ? "error"
                     : "miss";
 
                 stage("prospeo", outcome,
                     lookup.RejectedBecause ?? "Prospeo returned no usable address.",
                     lookup.ElapsedMs);
+
+                MarkHealth(context, lookup.HealthIssue, "Prospeo");
 
                 return;
             }
@@ -986,6 +1007,11 @@
                 stage("ai", "error",
                     "The " + ai.Provider + " call failed (" + ai.Model + ").",
                     timer.ElapsedMilliseconds);
+
+                // The model call failing outright is the provider account or
+                // service, not the contact: worth the same "check health".
+                MarkHealth(context, StageHealthIssues.Unavailable,
+                    string.IsNullOrWhiteSpace(ai.Provider) ? "AI model" : ai.Provider + " " + ai.Model);
 
                 return;
             }
@@ -1124,6 +1150,7 @@
                 lookup.Found && lookup.Score >= context.Threshold ? "hit"
                 : lookup.Found ? "miss"
                 : !lookup.ApiKeyConfigured ? "skipped"
+                : lookup.HealthIssue != null ? "error"
                 : string.IsNullOrEmpty(lookup.RequestUrl) ? "skipped"
                 : lookup.HttpStatus is >= 200 and < 300 ? "miss"
                 : "error";
@@ -1138,6 +1165,8 @@
                           "%, below the " + context.Threshold +
                           "% threshold, so it cannot settle the search on its own."),
                 lookup.ElapsedMs);
+
+            MarkHealth(context, lookup.HealthIssue, "Hunter");
 
             if (lookup.Found)
             {
@@ -1281,8 +1310,11 @@
             // it could not answer at all. A bulk run counts its figures off
             // these, so "we checked and it is bad" has to read as a check that
             // happened.
+            // A 200 can still be a refusal (bad key, no credits): that is an
+            // account error, never "not deliverable".
             var outcome =
-                !lookup.Answered
+                lookup.HealthIssue != null ? "error"
+                : !lookup.Answered
                     ? (lookup.ApiKeyConfigured && lookup.HttpStatus is >= 200 and < 300 ? "miss" : "error")
                 : lookup.Verdict == EmailVerificationVerdict.Deliverable ? "hit"
                 : "miss";
@@ -1295,6 +1327,22 @@
                       " stage found. " + lookup.Explain(),
                 lookup.ElapsedMs);
 
+            // Kept on the step so a bulk run can say why addresses were "not
+            // deliverable": a catch-all domain and a mailbox that does not
+            // exist are very different answers.
+            context.Diagnostics.Stages[^1].Verdict = verdict;
+
+            if (!lookup.Answered && lookup.HealthIssue == null && !string.IsNullOrWhiteSpace(lookup.RejectedBecause))
+                context.Diagnostics.Stages[^1].Detail += " " + lookup.RejectedBecause;
+
+            if (lookup.HealthIssue != null)
+            {
+                // ZeroBounce never looked at the address, so there is no
+                // verdict to apply and nothing to learn from.
+                MarkHealth(context, lookup.HealthIssue, "ZeroBounce");
+                return;
+            }
+
             // The verdict is now the candidate's confidence. ZeroBounce has
             // actually asked the mail server; the stage that found the address
             // was reading a web page.
@@ -1305,6 +1353,21 @@
             }
 
             await LearnFromVerdictAsync(context, subject, lookup, cancellationToken);
+        }
+
+        /// <summary>
+        /// Tags the step just recorded as a supplier account problem, so it is
+        /// reported as "check health of this stage" and not as a miss.
+        /// </summary>
+        private static void MarkHealth(EmailSearchContext context, string? issue, string tool)
+        {
+            if (issue == null || context.Diagnostics.Stages.Count == 0)
+                return;
+
+            var step = context.Diagnostics.Stages[^1];
+            step.Health = issue;
+            step.Tool = tool;
+            step.Detail = (step.Detail + " Account problem: " + StageHealthIssues.Describe(issue) + ".").Trim();
         }
 
         // ------------------------------------------------------ known pattern

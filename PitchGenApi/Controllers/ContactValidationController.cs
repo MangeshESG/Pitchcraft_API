@@ -744,7 +744,7 @@ namespace PitchGenApi.Controllers
             if (job == null)
                 return NotFound(new { success = false, message = "No such validation run." });
 
-            var dto = ContactValidationService.ToDto(job);
+            var dto = ContactValidationService.ToDto(job, await CallerIsAdminAsync(clientId));
 
             (dto.HighScoreCount, dto.LowScoreCount, dto.InconclusiveCount,
              dto.ProposedUpdateCount, dto.ConfirmedCount) = await RunTallyAsync(job);
@@ -886,10 +886,12 @@ namespace PitchGenApi.Controllers
                 .Take(Math.Clamp(take, 1, 200))
                 .ToListAsync();
 
+            var isAdmin = await CallerIsAdminAsync(clientId);
+
             return Ok(new
             {
                 success = true,
-                jobs = jobs.Select(ContactValidationService.ToDto)
+                jobs = jobs.Select(job => ContactValidationService.ToDto(job, isAdmin))
             });
         }
 

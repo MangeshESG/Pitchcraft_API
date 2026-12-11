@@ -3,6 +3,7 @@ namespace PitchGenApi.Services
     using System.Diagnostics;
     using System.Text.Json;
     using PitchGenApi.Interfaces;
+    using PitchGenApi.Model;
     using PitchGenApi.Model.DTOs;
 
     /// <summary>
@@ -153,6 +154,9 @@ namespace PitchGenApi.Services
                     result.RejectedBecause =
                         $"ZeroBounce replied {(int)response.StatusCode} {response.StatusCode}.";
 
+                    result.HealthIssue = StageHealthIssues.FromHttpStatus(result.HttpStatus)
+                        ?? (result.HttpStatus is 400 ? null : StageHealthIssues.Unavailable);
+
                     return result;
                 }
 
@@ -165,6 +169,7 @@ namespace PitchGenApi.Services
                 catch (JsonException ex)
                 {
                     result.RejectedBecause = "ZeroBounce returned unreadable JSON: " + ex.Message;
+                    result.HealthIssue = StageHealthIssues.Unavailable;
                     return result;
                 }
 
@@ -175,6 +180,16 @@ namespace PitchGenApi.Services
                 if (!string.IsNullOrWhiteSpace(parsed?.Error))
                 {
                     result.RejectedBecause = "ZeroBounce refused the request: " + parsed.Error.Trim();
+
+                    // "Invalid API Key or your account ran out of credits" is
+                    // one sentence for two causes, so it stays one issue.
+                    var said = parsed.Error.ToLowerInvariant();
+                    result.HealthIssue =
+                        said.Contains("credit") && said.Contains("key") ? StageHealthIssues.KeyOrCredits
+                        : said.Contains("credit") ? StageHealthIssues.OutOfCredits
+                        : said.Contains("key") ? StageHealthIssues.InvalidKey
+                        : said.Contains("limit") ? StageHealthIssues.RateLimited
+                        : StageHealthIssues.KeyOrCredits;
 
                     _logger.LogWarning(
                         "ZeroBounce refused a validation request: {Error}. " +
@@ -212,6 +227,14 @@ namespace PitchGenApi.Services
                     result.RejectedBecause = string.IsNullOrWhiteSpace(result.Status)
                         ? "ZeroBounce returned no status for this address."
                         : "ZeroBounce returned an unrecognised status '" + result.Status + "'.";
+
+                    // A 200 with no verdict in it is not "not deliverable": the
+                    // address was never judged. Reported as a stage to check.
+                    result.HealthIssue = StageHealthIssues.Unavailable;
+
+                    _logger.LogWarning(
+                        "ZeroBounce answered without a usable status: {Body}",
+                        rawBody.Length > 300 ? rawBody[..300] : rawBody);
                 }
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -224,6 +247,7 @@ namespace PitchGenApi.Services
             catch (HttpRequestException ex)
             {
                 result.RejectedBecause = "The ZeroBounce call failed: " + ex.Message;
+                result.HealthIssue = StageHealthIssues.Unavailable;
                 _logger.LogWarning(ex, "ZeroBounce validate call failed.");
             }
             finally

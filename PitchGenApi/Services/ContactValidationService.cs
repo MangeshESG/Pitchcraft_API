@@ -3438,6 +3438,26 @@
                 var stage = step.Node != null ? progress.ForNode(step.Node, key) : progress.For(key);
                 stage.Checked += 1;
 
+                if (!string.IsNullOrWhiteSpace(step.Detail))
+                    stage.LastDetail = step.Detail.Length > 400 ? step.Detail[..400] + "…" : step.Detail;
+
+                switch (step.Verdict)
+                {
+                    case "risky": stage.Risky += 1; break;
+                    case "unknown": stage.Unknown += 1; break;
+                    case "undeliverable": stage.Undeliverable += 1; break;
+                }
+
+                // The supplier account failed, not the search: it is neither a
+                // find nor a hand-off, and the panel says "check health".
+                if (step.Health != null)
+                {
+                    stage.HealthErrors += 1;
+                    stage.HealthIssue = step.Health;
+                    stage.Tool = step.Tool ?? stage.Tool;
+                    continue;
+                }
+
                 // For a finder, "hit" is an address found and anything else is
                 // a contact handed to the stage behind it. For the verifier the
                 // same two columns read as "deliverable" and "not
@@ -3647,6 +3667,50 @@
         // Mapping
         // =================================================================
 
+        /// <summary>
+        /// The job as the panel reads it. Suppliers are named in health
+        /// messages for an admin only.
+        /// </summary>
+        public static ValidationJobDto ToDto(ContactValidationJob job, bool isAdmin)
+        {
+            var dto = ToDto(job);
+
+            foreach (var stage in dto.StageProgress.Where(s => s.HealthErrors > 0))
+                stage.HealthMessage = StageHealthIssues.Message(stage.Stage, ToolFor(job, stage), isAdmin);
+
+            // What the stage last said about a contact: the quickest way for an
+            // admin to see why a box keeps answering "no". Admins only, because
+            // it can name a supplier.
+            if (isAdmin)
+            {
+                foreach (var stage in dto.StageProgress)
+                    stage.LastDetail = RowFor(job, stage)?.LastDetail;
+            }
+
+            dto.HealthWarnings = ReadEmailProgress(job).Stages
+                .Where(s => s.HealthErrors > 0)
+                .GroupBy(s => s.Stage)
+                .Select(group => new StageHealthWarningDto
+                {
+                    Stage = group.Key,
+                    Count = group.Sum(s => s.HealthErrors),
+                    Issue = group.Last().HealthIssue,
+                    Message = StageHealthIssues.Message(
+                        group.Key, group.Select(s => s.Tool).LastOrDefault(t => t != null), isAdmin),
+                    Detail = isAdmin ? StageHealthIssues.Describe(group.Last().HealthIssue) : null
+                })
+                .ToList();
+
+            return dto;
+        }
+
+        private static string? ToolFor(ContactValidationJob job, EmailStageProgressDto stage) =>
+            RowFor(job, stage)?.Tool;
+
+        private static EmailStageProgress? RowFor(ContactValidationJob job, EmailStageProgressDto stage) =>
+            ReadEmailProgress(job).Stages
+                .FirstOrDefault(s => stage.Node != null ? s.Node == stage.Node : s.Stage == stage.Stage && s.Node == null);
+
         public static ValidationJobDto ToDto(ContactValidationJob job) => new()
         {
             TargetFields = ReadTargetFields(job.TargetFieldsJson),
@@ -3766,6 +3830,11 @@
                         Checked = row?.Checked ?? 0,
                         Found = row?.Found ?? 0,
                         PassedOn = row?.PassedOn ?? 0,
+                        HealthErrors = row?.HealthErrors ?? 0,
+                        Risky = row?.Risky ?? 0,
+                        Unknown = row?.Unknown ?? 0,
+                        Undeliverable = row?.Undeliverable ?? 0,
+                        HealthIssue = row?.HealthIssue,
                         InProgress = RunHasEnded(job) ? 0 : row?.InProgress ?? 0
                     };
                 })
@@ -3808,6 +3877,11 @@
                         Checked = row?.Checked ?? 0,
                         Found = row?.Found ?? 0,
                         PassedOn = row?.PassedOn ?? 0,
+                        HealthErrors = row?.HealthErrors ?? 0,
+                        Risky = row?.Risky ?? 0,
+                        Unknown = row?.Unknown ?? 0,
+                        Undeliverable = row?.Undeliverable ?? 0,
+                        HealthIssue = row?.HealthIssue,
                         InProgress = RunHasEnded(job) ? 0 : row?.InProgress ?? 0
                     };
                 })
