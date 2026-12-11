@@ -23,5 +23,7 @@ namespace PitchGenApi.Model
         public bool use_all_datafiles { get; set; } // NEW
         public string? sort_key { get; set; }
         public string? sort_direction { get; set; }
+        public int? cached_contact_count { get; set; }
+        public DateTime? count_updated_at { get; set; }
     }
 }

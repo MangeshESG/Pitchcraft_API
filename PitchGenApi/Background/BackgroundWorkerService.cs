@@ -4,6 +4,8 @@ using PitchGenApi.Database;
 using PitchGenApi.Interfaces;
 using PitchGenApi.Model;
 using PitchGenApi.Services;
+using Microsoft.AspNetCore.Mvc;
+using PitchGenApi.Controllers;
 using Stripe.Terminal;
 
 public class BackgroundWorkerService : BackgroundService
@@ -24,6 +26,7 @@ public class BackgroundWorkerService : BackgroundService
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var viewCountLoop = Supervise("ViewCounts", RunViewCounts, stoppingToken);
         var backgroundJobsEnabled =
             _configuration.GetValue<bool>("BackgroundJobs:Enabled");
 
@@ -40,10 +43,10 @@ public class BackgroundWorkerService : BackgroundService
             Console.WriteLine("⚠️ Background jobs are disabled from appsettings.json");
             _diagnostics.MarkDisabled(
                 "Both BackgroundJobs:Enabled and Validation:RunnerEnabled are false in the configuration this process loaded.");
-            return Task.CompletedTask;
+            return viewCountLoop;
         }
 
-        var loops = new List<Task>();
+        var loops = new List<Task> { viewCountLoop };
 
         if (backgroundJobsEnabled)
         {
@@ -71,6 +74,60 @@ public class BackgroundWorkerService : BackgroundService
         }
 
         return Task.WhenAll(loops);
+    }
+
+    private async Task RunViewCounts(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var cutoff = DateTime.UtcNow.AddMinutes(-5);
+            var candidates = await db.crm_views.AsNoTracking()
+                .Where(view => view.count_updated_at == null || view.count_updated_at < cutoff)
+                .OrderBy(view => view.count_updated_at)
+                .Select(view => new { view.id, view.client_id })
+                .Take(10).ToListAsync(stoppingToken);
+
+            foreach (var candidate in candidates)
+            {
+                var claimedAt = DateTime.UtcNow;
+                var claimed = await db.crm_views
+                    .Where(view => view.id == candidate.id &&
+                        (view.count_updated_at == null || view.count_updated_at < cutoff))
+                    .ExecuteUpdateAsync(update => update.SetProperty(
+                        view => view.count_updated_at, (DateTime?)claimedAt), stoppingToken);
+                if (claimed == 0) continue;
+
+                try
+                {
+                    var controller = ActivatorUtilities.CreateInstance<CrmController>(scope.ServiceProvider);
+                    var result = await controller.GetViewContacts(new()
+                    {
+                        ClientId = candidate.client_id,
+                        ViewId = candidate.id,
+                        CountOnly = true
+                    });
+                    if ((result as OkObjectResult)?.Value is not PitchGenApi.Model.DTOs.ViewContactCountResult count)
+                        throw new InvalidOperationException($"Could not count view {candidate.id}.");
+
+                    await db.crm_views.Where(view => view.id == candidate.id && view.count_updated_at == claimedAt)
+                        .ExecuteUpdateAsync(update => update
+                            .SetProperty(view => view.cached_contact_count, (int?)count.Total)
+                            .SetProperty(view => view.count_updated_at, (DateTime?)DateTime.UtcNow), stoppingToken);
+                }
+                catch (Exception error) when (!stoppingToken.IsCancellationRequested)
+                {
+                    Console.WriteLine($"View count refresh failed for {candidate.id}: {error.Message}");
+                    var retryAt = DateTime.UtcNow.AddMinutes(-4.5);
+                    await db.crm_views.Where(view => view.id == candidate.id && view.count_updated_at == claimedAt)
+                        .ExecuteUpdateAsync(update => update.SetProperty(
+                            view => view.count_updated_at, (DateTime?)retryAt), stoppingToken);
+                }
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(candidates.Count == 0 ? 15 : 1), stoppingToken);
+        }
     }
 
     /// <summary>

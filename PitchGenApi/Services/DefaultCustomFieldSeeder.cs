@@ -124,6 +124,55 @@ namespace PitchGenApi.Services
             if (!fieldsToAdd.Any())
                 return;
 
+            var personalOrder = new Dictionary<string, long>
+            {
+                ["linkedin_connection"] = 0,
+                ["when_to_follow_up"] = 1,
+                ["status"] = 2
+            };
+            var statusOrder = new Dictionary<string, long>
+            {
+                ["next_step"] = 0,
+                ["account"] = 1,
+                ["contact_type"] = 2,
+                ["stage"] = 3,
+                ["dnc_reason"] = 4
+            };
+
+            var statusFields = fieldsToAdd.Where(field => statusOrder.ContainsKey(field.field_key)).ToList();
+            if (statusFields.Count > 0)
+            {
+                var statusGroup = await _context.crm_custom_field_groups
+                    .FirstOrDefaultAsync(group => group.client_id == clientId && group.name == "Status");
+                if (statusGroup == null)
+                {
+                    statusGroup = new CrmCustomFieldGroup
+                    {
+                        client_id = clientId,
+                        name = "Status",
+                        description = "Status etc",
+                        sort_order = 0,
+                        created_at = now,
+                        updated_at = now
+                    };
+                    _context.crm_custom_field_groups.Add(statusGroup);
+                    await _context.SaveChangesAsync();
+                }
+
+                foreach (var field in statusFields)
+                {
+                    field.group_id = statusGroup.id;
+                    field.sort_order = statusOrder[field.field_key];
+                }
+            }
+
+            foreach (var field in fieldsToAdd)
+            {
+                if (!personalOrder.TryGetValue(field.field_key, out var order)) continue;
+                field.assigned_system_group_key = "personal";
+                field.sort_order = order;
+            }
+
             _context.crm_custom_fields.AddRange(fieldsToAdd);
             await _context.SaveChangesAsync();
         }

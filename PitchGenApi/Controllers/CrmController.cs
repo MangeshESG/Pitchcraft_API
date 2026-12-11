@@ -5324,30 +5324,18 @@ namespace PitchGenApi.Controllers
                     v.category_id,
                     v.use_all_datafiles,
                     v.sort_key,
-                    v.sort_direction
+                    v.sort_direction,
+                    v.cached_contact_count
                 })
                 .ToListAsync();
 
-            var countedViews = new List<object>();
-            foreach (var view in views)
-            {
-                var result = await GetViewContacts(new ViewContactsRequest
-                {
-                    ClientId = clientId,
-                    ViewId = view.id,
-                    CountOnly = true
-                });
-                var count = (result as OkObjectResult)?.Value as ViewContactCountResult;
-                countedViews.Add(new
-                {
-                    view.id, view.name, view.description, view.created_at,
-                    view.category_id, view.use_all_datafiles, view.sort_key, view.sort_direction,
-                    contactCount = count?.Total
-                });
-            }
-
             var systemView = UnsubscribeSystemView(clientId);
-            var response = countedViews;
+            var response = views.Select(view => (object)new
+            {
+                view.id, view.name, view.description, view.created_at,
+                view.category_id, view.use_all_datafiles, view.sort_key, view.sort_direction,
+                contactCount = view.cached_contact_count
+            }).ToList();
             response.Insert(0, new { systemView.id, systemView.name, systemView.description,
                 isSystem = true, use_all_datafiles = true, systemView.filters_json,
                 contactCount = await UnsubscribeSystemContacts(clientId).CountAsync() });
