@@ -1799,10 +1799,11 @@ namespace PitchGenApi.Controllers
                     {
                         var candidate = request.contacts[index];
                         var normalizedEmail = candidate.email?.Trim().ToLowerInvariant();
-                        var hasEmail = !string.IsNullOrWhiteSpace(normalizedEmail);
+                        var hasEmail = !string.IsNullOrWhiteSpace(normalizedEmail) &&
+                            System.Text.RegularExpressions.Regex.IsMatch(normalizedEmail, @"^[^\s@]+@[^\s@]+\.[^\s@]+$");
 
-                        // Duplicate detection only applies when an email is present.
-                        // Contacts may be imported without an email, name, or LinkedIn URL.
+                        // Only valid email addresses identify duplicate contacts. Blank or
+                        // malformed addresses do not cause an imported row to be skipped.
                         if (hasEmail && existingEmailSet.Contains(normalizedEmail!))
                         {
                             skippedContacts.Add(new
@@ -5205,6 +5206,8 @@ namespace PitchGenApi.Controllers
                     v.filters_json,
                     v.category_id,
                     v.use_all_datafiles,
+                    v.sort_key,
+                    v.sort_direction,
 
                     dataFileIds = _context.crm_view_datafiles
                         .Where(x => x.view_id == v.id)
@@ -5233,6 +5236,12 @@ namespace PitchGenApi.Controllers
         [HttpPost("create-view")]
         public async Task<IActionResult> CreateView([FromBody] CreateViewDto dto)
         {
+            if (dto.SortKey?.Length > 200 ||
+                dto.SortDirection != null &&
+                !string.Equals(dto.SortDirection, "asc", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(dto.SortDirection, "desc", StringComparison.OrdinalIgnoreCase))
+                return BadRequest(new { message = "Invalid view sort." });
+
             var strategy = _context.Database.CreateExecutionStrategy();
 
             return await strategy.ExecuteAsync<IActionResult>(async () =>
@@ -5248,7 +5257,9 @@ namespace PitchGenApi.Controllers
                         description = dto.Description,
                         filters_json = dto.FiltersJson,
                         created_at = DateTime.UtcNow,
-                        use_all_datafiles = dto.UseAllDataFiles
+                        use_all_datafiles = dto.UseAllDataFiles,
+                        sort_key = dto.SortKey?.Trim(),
+                        sort_direction = dto.SortKey == null ? null : dto.SortDirection?.ToLowerInvariant()
                     };
 
                     _context.crm_views.Add(view);
@@ -5311,16 +5322,55 @@ namespace PitchGenApi.Controllers
                     v.description,
                     v.created_at,
                     v.category_id,
-                    v.use_all_datafiles
+                    v.use_all_datafiles,
+                    v.sort_key,
+                    v.sort_direction
                 })
                 .ToListAsync();
 
+            var countedViews = new List<object>();
+            foreach (var view in views)
+            {
+                var result = await GetViewContacts(new ViewContactsRequest
+                {
+                    ClientId = clientId,
+                    ViewId = view.id,
+                    CountOnly = true
+                });
+                var count = (result as OkObjectResult)?.Value as ViewContactCountResult;
+                countedViews.Add(new
+                {
+                    view.id, view.name, view.description, view.created_at,
+                    view.category_id, view.use_all_datafiles, view.sort_key, view.sort_direction,
+                    contactCount = count?.Total
+                });
+            }
+
             var systemView = UnsubscribeSystemView(clientId);
-            var response = views.Select(v => (object)v).ToList();
+            var response = countedViews;
             response.Insert(0, new { systemView.id, systemView.name, systemView.description,
                 isSystem = true, use_all_datafiles = true, systemView.filters_json,
                 contactCount = await UnsubscribeSystemContacts(clientId).CountAsync() });
             return Ok(response);
+        }
+
+        [HttpPost("view-sort")]
+        public async Task<IActionResult> SaveViewSort([FromBody] SaveViewSortRequest dto)
+        {
+            if (dto.ClientId <= 0 || dto.ViewId <= 0 || string.IsNullOrWhiteSpace(dto.SortKey) ||
+                dto.SortKey.Length > 200 ||
+                !string.Equals(dto.SortDirection, "asc", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(dto.SortDirection, "desc", StringComparison.OrdinalIgnoreCase))
+                return BadRequest(new { message = "A valid client, view, sort key and direction are required." });
+
+            var view = await _context.crm_views.FirstOrDefaultAsync(v =>
+                v.id == dto.ViewId && v.client_id == dto.ClientId);
+            if (view == null) return NotFound(new { message = "View not found." });
+
+            view.sort_key = dto.SortKey.Trim();
+            view.sort_direction = dto.SortDirection!.ToLowerInvariant();
+            await _context.SaveChangesAsync();
+            return Ok(new { view.sort_key, view.sort_direction });
         }
 
         [HttpPost("delete-view")]
@@ -5563,7 +5613,10 @@ namespace PitchGenApi.Controllers
                 queryTimer.Restart();
 
                 if (!isSystemView && !dataFileIds.Any() && !segmentIds.Any())
+                {
+                    if (dto.CountOnly) return Ok(new ViewContactCountResult(0));
                     return Ok(new { total = 0, page = dto.Page <= 0 ? 1 : dto.Page, pageSize = dto.PageSize <= 0 ? 0 : dto.PageSize, contacts = new List<object>() });
+                }
 
                 var query = _context.contacts.AsNoTracking();
                 if (isSystemView)
@@ -5613,6 +5666,8 @@ namespace PitchGenApi.Controllers
                 var requestedPageSize = dto.PageSize <= 0 ? 0 : Math.Min(dto.PageSize, 200);
                 var filtersAppliedInDatabase = TryApplyViewFiltersInDatabase(
                     query, isSystemView ? null : payload, dto.ClientId, out var databaseFilteredQuery);
+                if (dto.CountOnly && filtersAppliedInDatabase)
+                    return Ok(new ViewContactCountResult(await databaseFilteredQuery.CountAsync()));
                 int? databaseFilteredTotal = null;
                 if (filtersAppliedInDatabase)
                 {
@@ -5639,7 +5694,7 @@ namespace PitchGenApi.Controllers
 
                 // Lightweight projection: large generated/research payloads are
                 // represented by existence flags only.
-                if (!filtersAppliedInDatabase) query = await SortContactsAsync(query, dto.ClientId, dto.SortBy, dto.SortDirection);
+                if (!filtersAppliedInDatabase && !dto.CountOnly) query = await SortContactsAsync(query, dto.ClientId, dto.SortBy, dto.SortDirection);
                 var contacts = await query.Select(c => new
                 {
                     c.id,
@@ -5668,7 +5723,10 @@ namespace PitchGenApi.Controllers
                 queryTimer.Restart();
 
                 if (!contacts.Any())
+                {
+                    if (dto.CountOnly) return Ok(new ViewContactCountResult(0));
                     return Ok(new { total = 0, page = dto.Page <= 0 ? 1 : dto.Page, pageSize = dto.PageSize <= 0 ? 0 : dto.PageSize, contacts = new List<object>() });
+                }
 
                 var contactIds = contacts.Select(c => c.id).ToList();
                 var contactIdSet = contactIds.ToHashSet();
@@ -5786,6 +5844,7 @@ namespace PitchGenApi.Controllers
                     _context, dto.ClientId, payload, contactIds, contactEmails);
                 var filtered = TrackingFilterHelper.ApplyFilters(
                     result, payload, trackingContext, await GetClientTimeZoneAsync(dto.ClientId));
+                if (dto.CountOnly) return Ok(new ViewContactCountResult(filtered.Count));
                 Console.WriteLine($"[View Contacts Timing] Tracking and filters ({filtered.Count} matched): {queryTimer.ElapsedMilliseconds} ms");
                 queryTimer.Restart();
 

@@ -21,5 +21,7 @@ namespace PitchGenApi.Model
 
         public DateTime created_at { get; set; }
         public bool use_all_datafiles { get; set; } // NEW
+        public string? sort_key { get; set; }
+        public string? sort_direction { get; set; }
     }
 }

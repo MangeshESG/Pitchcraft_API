@@ -22,6 +22,21 @@
         public bool NotKrafted { get; set; }
         public bool KraftedNotSent { get; set; }
         public bool IncludeEmailContent { get; set; } = true;
+        public bool CountOnly { get; set; }
+    }
+
+    public class ViewContactCountResult
+    {
+        public int Total { get; set; }
+        public ViewContactCountResult(int total) => Total = total;
+    }
+
+    public class SaveViewSortRequest
+    {
+        public int ClientId { get; set; }
+        public int ViewId { get; set; }
+        public string? SortKey { get; set; }
+        public string? SortDirection { get; set; }
     }
 
     /// <summary>
