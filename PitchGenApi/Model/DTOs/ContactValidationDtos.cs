@@ -252,6 +252,12 @@
         public List<StageHealthWarningDto> HealthWarnings { get; set; } = new();
 
         /// <summary>
+        /// The branching flow this run followed, as it was when the run was
+        /// queued. Null for a list run. The panel draws the results on it.
+        /// </summary>
+        public PitchGenApi.Model.EmailEnrichmentFlow? Flow { get; set; }
+
+        /// <summary>
         /// The four outcomes an email run is read by: an address for someone
         /// who had none, a different address for someone who had one, the
         /// address on file found again, and nobody found at all.
@@ -324,6 +330,9 @@
 
         /// <summary>Contacts the stage could not check because of its supplier account.</summary>
         public int HealthErrors { get; set; }
+
+        /// <summary>Flow boxes: contacts the box could not ask about (no LinkedIn URL, no key). They took the "not found" arrow.</summary>
+        public int Skipped { get; set; }
 
         /// <summary>out_of_credits, invalid_key, key_or_credits, rate_limited, no_access or unavailable.</summary>
         public string? HealthIssue { get; set; }

@@ -3429,8 +3429,24 @@
                 // is a stage, so neither matches and neither is counted.
                 var key = EmailEnrichmentStages.FindByTraceName(step.Name)?.Key;
 
-                if (key == null || step.Outcome == "skipped")
+                if (key == null)
                     continue;
+
+                // A list run skips a stage quietly. A flow box that skipped
+                // (no LinkedIn URL for Prospeo, say) still sent the contact
+                // down its "not found" arrow, and the results graph needs it
+                // counted or the arrows out of it would not add up.
+                if (step.Outcome == "skipped")
+                {
+                    if (step.Node != null)
+                    {
+                        var skippedAt = progress.ForNode(step.Node, key);
+                        skippedAt.Checked += 1;
+                        skippedAt.Skipped += 1;
+                    }
+
+                    continue;
+                }
 
                 // A flow run counts per box: verification after the pattern
                 // and verification after the paid source are different boxes
@@ -3749,6 +3765,11 @@
             UsesFlow = job.CheckType == ValidationCheckTypes.EmailVerification &&
                        !string.IsNullOrWhiteSpace(job.FlowJson),
 
+            // The flow the run followed, so the panel can draw the results on
+            // it: boxes, arrows and endings exactly as they were at run time,
+            // even if the preset has been edited since.
+            Flow = job.CheckType == ValidationCheckTypes.EmailVerification ? job.Flow : null,
+
             NewEmailCount = ReadEmailProgress(job).NewEmails,
             UpdatedEmailCount = ReadEmailProgress(job).UpdatedEmails,
             ConfirmedEmailCount = ReadEmailProgress(job).ConfirmedEmails,
@@ -3831,6 +3852,7 @@
                         Found = row?.Found ?? 0,
                         PassedOn = row?.PassedOn ?? 0,
                         HealthErrors = row?.HealthErrors ?? 0,
+                        Skipped = row?.Skipped ?? 0,
                         Risky = row?.Risky ?? 0,
                         Unknown = row?.Unknown ?? 0,
                         Undeliverable = row?.Undeliverable ?? 0,
@@ -3878,6 +3900,7 @@
                         Found = row?.Found ?? 0,
                         PassedOn = row?.PassedOn ?? 0,
                         HealthErrors = row?.HealthErrors ?? 0,
+                        Skipped = row?.Skipped ?? 0,
                         Risky = row?.Risky ?? 0,
                         Unknown = row?.Unknown ?? 0,
                         Undeliverable = row?.Undeliverable ?? 0,

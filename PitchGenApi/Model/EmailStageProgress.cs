@@ -43,6 +43,13 @@ namespace PitchGenApi.Model
         /// </summary>
         public int HealthErrors { get; set; }
 
+        /// <summary>
+        /// Flow boxes only: contacts this box could not ask about (no LinkedIn
+        /// URL, no key configured). Counted in Checked; they left by the "not
+        /// found" arrow like a miss.
+        /// </summary>
+        public int Skipped { get; set; }
+
         /// <summary>The latest account problem seen, one of StageHealthIssues.</summary>
         public string? HealthIssue { get; set; }
 
