@@ -23,6 +23,7 @@ namespace PitchGenApi.Controllers
         private readonly AppDbContext _context;
         private readonly IUserRepository _userRepository;
         private readonly JwtService _jwtService;
+        private readonly AuthSessionService _sessions;
         private readonly IResetPassworde _resetPassword;
         private readonly IStripeRepository _stripe;
         private readonly IRegisterEmailSender _register;
@@ -35,11 +36,12 @@ namespace PitchGenApi.Controllers
 
 
 
-        public LoginController(AppDbContext context, IStripeRepository stripe, IUserRepository userRepository, JwtService jwtService, IResetPassworde resetPassword, IRegisterEmailSender register, ICompanyAlertService companyAlert, DefaultCustomFieldSeeder defaultCustomFieldSeeder, ISecuritySettingsService securitySettings, ISuperAdminGuard superAdminGuard, IConfiguration configuration, IHttpClientFactory httpClientFactory)
+        public LoginController(AppDbContext context, IStripeRepository stripe, IUserRepository userRepository, JwtService jwtService, AuthSessionService sessions, IResetPassworde resetPassword, IRegisterEmailSender register, ICompanyAlertService companyAlert, DefaultCustomFieldSeeder defaultCustomFieldSeeder, ISecuritySettingsService securitySettings, ISuperAdminGuard superAdminGuard, IConfiguration configuration, IHttpClientFactory httpClientFactory)
         {
             _context = context;
             _userRepository = userRepository;
             _jwtService = jwtService;
+            _sessions = sessions;
             _resetPassword = resetPassword;
             _stripe = stripe;
             _register = register;
@@ -126,6 +128,7 @@ namespace PitchGenApi.Controllers
                 {
                     return Unauthorized(new { Message = "User not found" });
                 }
+                if (user.IsSuspended) return Unauthorized(new { Message = "This account is suspended." });
 
                 if (!VerifyPassword(dto.password, user.PasswordHash))
                 {
@@ -140,11 +143,13 @@ namespace PitchGenApi.Controllers
                 {
                     Console.WriteLine("Trusted device login");
 
+                    var sessionId = await _sessions.CreateAsync(user.Id, dto.KeepSignedIn, Response);
+
                     var tokenDirect = _jwtService.GeneratenewToken(
                         dto.username,
                         user.Id,
                         user.FirstName?.ToString(),
-                        user.LastName?.ToString());
+                        user.LastName?.ToString(), sessionId);
 
                     return Ok(new
                     {
@@ -159,11 +164,13 @@ namespace PitchGenApi.Controllers
                 {
                     Console.WriteLine("OTP disabled by admin - signing in directly");
 
+                    var sessionId = await _sessions.CreateAsync(user.Id, dto.KeepSignedIn, Response);
+
                     var tokenNoOtp = _jwtService.GeneratenewToken(
                         dto.username,
                         user.Id,
                         user.FirstName?.ToString(),
-                        user.LastName?.ToString());
+                        user.LastName?.ToString(), sessionId);
 
                     try
                     {
@@ -248,7 +255,7 @@ namespace PitchGenApi.Controllers
         }
 
         [HttpPost("verify_trust_otp")]
-        public async Task<IActionResult> TrustedDivice([FromQuery] string? username, [FromQuery] string otp, [FromQuery] bool trustthisdivice)
+        public async Task<IActionResult> TrustedDivice([FromQuery] string? username, [FromQuery] string otp, [FromQuery] bool trustthisdivice, [FromQuery] bool keepSignedIn = false)
         {
             var user = await _userRepository.GetUser(username);
 
@@ -257,8 +264,6 @@ namespace PitchGenApi.Controllers
             var browserName = EmailTrackingHelper.GetBrowserName(userAgent);
 
             var otpDetails = await _userRepository.GetOtpDetails(otp, username);
-
-            await _register.TrustOtpEmail(user.Email, otp, user.FirstName, ipAddress, browserName);
 
             if (string.IsNullOrEmpty(otp) ||
                 user == null ||
@@ -276,8 +281,7 @@ namespace PitchGenApi.Controllers
 
             if (trustthisdivice)
             {
-                Random rnd = new Random();
-                int r = rnd.Next(100000, 999999);
+                int r = RandomNumberGenerator.GetInt32(100000, 1000000);
                 DateTime expiry = DateTime.Now.AddDays(30);
 
                 user.TrustDiviceNumber = r;
@@ -288,7 +292,9 @@ namespace PitchGenApi.Controllers
                 //return Ok(new { message = "Device trusted for 30 days", code = r });
             }
 
-            var token = _jwtService.GeneratenewToken(user.Username, user.Id, user.FirstName.ToString(), user.LastName.ToString());
+            if (user.IsSuspended) return Unauthorized(new { message = "This account is suspended." });
+            var sessionId = await _sessions.CreateAsync(user.Id, keepSignedIn, Response);
+            var token = _jwtService.GeneratenewToken(user.Username, user.Id, user.FirstName.ToString(), user.LastName.ToString(), sessionId);
             try
             {
                 await _register.LoginDetect(user, ipAddress, browserName);
@@ -420,8 +426,7 @@ namespace PitchGenApi.Controllers
 
             if (request.trustthisdivice)
             {
-                Random rnd = new Random();
-                int r = rnd.Next(100000, 999999);
+                int r = RandomNumberGenerator.GetInt32(100000, 1000000);
                 DateTime expiry = DateTime.Now.AddDays(30);
 
                 client.TrustDiviceNumber = r;
@@ -431,7 +436,8 @@ namespace PitchGenApi.Controllers
 
                 //return Ok(new { message = "Device trusted for 30 days", code = r });
             }
-            var token = _jwtService.GeneratenewToken(client.Username, client.Id, client.FirstName.ToString(), client.LastName.ToString());
+            var sessionId = await _sessions.CreateAsync(client.Id, false, Response);
+            var token = _jwtService.GeneratenewToken(client.Username, client.Id, client.FirstName.ToString(), client.LastName.ToString(), sessionId);
 
             try
             {
@@ -567,6 +573,7 @@ namespace PitchGenApi.Controllers
                 var target = matches[0];
                 target.PasswordHash = PasswordHasher.HashPassword(request.NewPassword);
                 await _context.SaveChangesAsync();
+                await _sessions.RevokeAllAsync(target.Id);
 
                 return Ok(new
                 {
@@ -747,6 +754,7 @@ namespace PitchGenApi.Controllers
 
                 if (target == null)
                     return NotFound(new { message = "Client not found." });
+                if (target.IsSuspended) return Unauthorized(new { message = "This account is suspended." });
 
                 if (target.Id == admin.Id)
                     return BadRequest(new { message = "You are already signed in as this account." });
@@ -755,11 +763,14 @@ namespace PitchGenApi.Controllers
                 Console.WriteLine(
                     $"Admin {admin.Username} ({admin.Id}) signed in as client {target.Username} ({target.Id})");
 
+                var sessionId = await _sessions.CreateAsync(target.Id, false, Response);
+                if (Guid.TryParseExact(User.FindFirst("sid")?.Value, "N", out var adminSessionId))
+                    await _sessions.RevokeAsync(adminSessionId);
                 var token = _jwtService.GeneratenewToken(
                     target.Username,
                     target.Id,
                     target.FirstName ?? "",
-                    target.LastName ?? "");
+                    target.LastName ?? "", sessionId);
 
                 return Ok(new
                 {
@@ -786,8 +797,8 @@ namespace PitchGenApi.Controllers
         }
 
         /// <summary>
-        /// Re-issues the caller's token so an active session does not die at the
-        /// Jwt:ExpiryMinutes mark while they are still working.
+        /// Re-issues the caller's access token while its server session remains
+        /// valid. A remembered session keeps its original 30-day deadline.
         ///
         /// [Authorize] is the whole check: a request only gets here carrying a
         /// token we signed that has not expired yet, so this can never revive a
@@ -802,6 +813,8 @@ namespace PitchGenApi.Controllers
         [HttpPost("renew")]
         public async Task<IActionResult> RenewSession()
         {
+            if (User.FindFirst("sid") == null && User.FindFirst("UserRole") == null)
+                return Unauthorized(new { message = "Sign in again to start a secure session." });
             // Same claim the impersonation endpoint and the super-admin guard
             // read, so one signed token identifies the caller everywhere.
             if (!int.TryParse(User.FindFirst("UserId")?.Value, out var callerId) ||
@@ -812,14 +825,70 @@ namespace PitchGenApi.Controllers
 
             var exists = await _context.ClientDetails
                 .AsNoTracking()
-                .AnyAsync(client => client.Id == callerId);
+                .AnyAsync(client => client.Id == callerId && !client.IsSuspended);
 
             if (!exists)
             {
                 return Unauthorized(new { message = "This account is no longer active." });
             }
 
+            if (Guid.TryParseExact(User.FindFirst("sid")?.Value, "N", out var sessionId))
+            {
+                await _context.AuthSessions.Where(session => session.Id == sessionId && !session.IsPersistent)
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(session => session.ExpiresAt, DateTime.UtcNow.AddMinutes(60)));
+            }
             return Ok(new { Token = _jwtService.RenewToken(User.Claims) });
+        }
+
+        [HttpPost("refresh")]
+        public async Task<IActionResult> RefreshSession()
+        {
+            if (Request.Headers["X-Pitchkraft-Refresh"] != "1") return BadRequest();
+            var refreshed = await _sessions.RefreshAsync(Request, Response);
+            if (refreshed == null) return Unauthorized();
+            var (session, user) = refreshed.Value;
+            return Ok(new
+            {
+                Token = _jwtService.GeneratenewToken(user.Username, user.Id,
+                    user.FirstName ?? "", user.LastName ?? "", session.Id),
+                user.Id, user.Username, user.Email, user.FirstName, user.LastName, user.IsAdmin
+            });
+        }
+
+        [Authorize]
+        [HttpGet("session-status")]
+        public IActionResult SessionStatus() => NoContent();
+
+        [HttpPost("logout")]
+        public async Task<IActionResult> Logout()
+        {
+            if (Request.Headers["X-Pitchkraft-Refresh"] != "1") return BadRequest();
+            var current = await _sessions.RefreshAsync(Request, Response);
+            if (current != null) await _sessions.RevokeAsync(current.Value.Session.Id);
+            else if (User.Identity?.IsAuthenticated == true &&
+                Guid.TryParseExact(User.FindFirst("sid")?.Value, "N", out var sessionId))
+                await _sessions.RevokeAsync(sessionId);
+            AuthSessionService.ClearCookie(Response);
+            return NoContent();
+        }
+
+        public record SuspensionRequest(int ClientId, bool Suspend);
+
+        [Authorize]
+        [HttpPost("admin/suspension")]
+        public async Task<IActionResult> SetSuspension([FromBody] SuspensionRequest request)
+        {
+            if (!Guid.TryParseExact(User.FindFirst("sid")?.Value, "N", out _) ||
+                !int.TryParse(User.FindFirst("UserId")?.Value, out var callerId) ||
+                !await _context.ClientDetails.AsNoTracking()
+                    .AnyAsync(client => client.Id == callerId && client.IsAdmin)) return Forbid();
+            if (request.ClientId <= 0 || request.ClientId == callerId) return BadRequest();
+            var client = await _context.ClientDetails.FirstOrDefaultAsync(item => item.Id == request.ClientId);
+            if (client == null) return NotFound();
+            client.IsSuspended = request.Suspend;
+            await _context.SaveChangesAsync();
+            if (request.Suspend) await _sessions.RevokeAllAsync(client.Id);
+            return NoContent();
         }
 
         // ---------------- PROFILE ----------------
@@ -951,6 +1020,7 @@ namespace PitchGenApi.Controllers
 
                 user.PasswordHash = PasswordHasher.HashPassword(request.NewPassword);
                 await _context.SaveChangesAsync();
+                await _sessions.RevokeAllAsync(user.Id);
 
                 return Ok(new { success = true, message = "Password changed successfully." });
             }

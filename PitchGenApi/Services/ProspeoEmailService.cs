@@ -22,39 +22,30 @@ namespace PitchGenApi.Services
         private const string EnrichEndpoint = "https://api.prospeo.io/enrich-person";
 
         private readonly HttpClient _httpClient;
-        private readonly IConfiguration _configuration;
+        private readonly SupplierApiKeyService _supplierKeys;
         private readonly ILogger<ProspeoEmailService> _logger;
 
         public ProspeoEmailService(
             HttpClient httpClient,
-            IConfiguration configuration,
+            SupplierApiKeyService supplierKeys,
             ILogger<ProspeoEmailService> logger)
         {
             _httpClient = httpClient;
-            _configuration = configuration;
+            _supplierKeys = supplierKeys;
             _logger = logger;
         }
 
-        private string? ApiKey
-        {
-            get
-            {
-                var key = _configuration["Prospeo:ApiKey"];
-                return string.IsNullOrWhiteSpace(key) ? null : key.Trim();
-            }
-        }
-
-        public bool IsConfigured => ApiKey != null;
+        public bool IsConfigured => _supplierKeys.HasKey("prospeo");
 
         public async Task<ProspeoLookupResult> FindEmailAsync(
             string linkedInUrl,
             CancellationToken cancellationToken = default)
         {
-            var apiKey = ApiKey;
+            var apiKey = await _supplierKeys.GetKeyOrNullAsync("prospeo", cancellationToken);
 
             if (apiKey == null)
             {
-                var skipped = ProspeoLookupResult.Skipped("No Prospeo:ApiKey is configured.");
+                var skipped = ProspeoLookupResult.Skipped("Prospeo API key is not configured in supplier accounts.");
                 skipped.Endpoint = EnrichEndpoint;
                 return skipped;
             }

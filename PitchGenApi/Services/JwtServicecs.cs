@@ -35,7 +35,7 @@ namespace PitchGenApi.Services
                 issuer,
                 audience,
                 claims,
-                expires: DateTime.Now.AddMinutes(expiryMinutes),
+                expires: DateTime.UtcNow.AddMinutes(expiryMinutes),
                 signingCredentials: credentials);
 
             return new JwtSecurityTokenHandler().WriteToken(token);
@@ -81,26 +81,27 @@ namespace PitchGenApi.Services
                 issuer,
                 audience,
                 carried,
-                expires: DateTime.Now.AddMinutes(expiryMinutes),
+                expires: DateTime.UtcNow.AddMinutes(expiryMinutes),
                 signingCredentials: credentials);
 
             return new JwtSecurityTokenHandler().WriteToken(token);
         }
 
-        public string GeneratenewToken(string username, int userId, string firstname, string lastname) // Add userId parameter
+        public string GeneratenewToken(string username, int userId, string firstname, string lastname, Guid sessionId)
         {
             var key = Encoding.UTF8.GetBytes(_configuration["Jwt:Key"]);
             var issuer = _configuration["Jwt:Issuer"];
             var audience = _configuration["Jwt:Audience"];
             var expiryMinutes = int.Parse(_configuration["Jwt:ExpiryMinutes"]); // Parse to int
 
-            var claims = new[] {
+            var claims = new List<Claim> {
             new Claim(ClaimTypes.Name, username), // Keep username
             new Claim("UserId", userId.ToString()), // Add UserId as a custom claim
             new Claim("firstname", firstname.ToString()), // Add UserId as a custom claim
             new Claim ("lastname", lastname.ToString()),
             // ... any other claims
         };
+            claims.Add(new Claim("sid", sessionId.ToString("N")));
 
             var credentials = new SigningCredentials(new SymmetricSecurityKey(key), SecurityAlgorithms.HmacSha256);
 
@@ -108,7 +109,7 @@ namespace PitchGenApi.Services
                 issuer,
                 audience,
                 claims,
-                expires: DateTime.Now.AddMinutes(expiryMinutes),
+                expires: DateTime.UtcNow.AddMinutes(expiryMinutes),
                 signingCredentials: credentials);
 
             return new JwtSecurityTokenHandler().WriteToken(token);

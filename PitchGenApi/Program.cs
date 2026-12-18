@@ -55,6 +55,9 @@ builder.Host.UseSerilog((context, configuration) => configuration
 // ===============================
 builder.Services.Configure<OpenAISettings>(
     builder.Configuration.GetSection("OpenAI"));
+builder.Services.AddScoped<SupplierApiKeyService>();
+builder.Services.AddScoped<SupplierBalanceService>();
+builder.Services.AddHostedService<SupplierBalanceWorker>();
 
 // ===============================
 // ✅ Kestrel configuration
@@ -164,6 +167,31 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ValidIssuer = builder.Configuration["Jwt:Issuer"],
             ValidAudience = builder.Configuration["Jwt:Audience"],
             IssuerSigningKey = new SymmetricSecurityKey(key)
+        };
+        options.Events = new JwtBearerEvents
+        {
+            OnTokenValidated = async context =>
+            {
+                // Existing JWTs have no session ID. Let them reach their normal
+                // 60-minute expiry while new session-bound tokens use revocation.
+                var claim = context.Principal?.FindFirst("sid")?.Value;
+                if (claim == null) return;
+                if (!Guid.TryParseExact(claim, "N", out var sessionId) ||
+                    !int.TryParse(context.Principal?.FindFirst("UserId")?.Value, out var clientId))
+                {
+                    context.Fail("Invalid session.");
+                    return;
+                }
+
+                var db = context.HttpContext.RequestServices.GetRequiredService<AppDbContext>();
+                var now = DateTime.UtcNow;
+                var valid = await db.AuthSessions.AsNoTracking().AnyAsync(session =>
+                    session.Id == sessionId && session.ClientId == clientId &&
+                    session.RevokedAt == null && session.ExpiresAt > now);
+                var active = valid && await db.ClientDetails.AsNoTracking()
+                    .AnyAsync(client => client.Id == clientId && !client.IsSuspended);
+                if (!active) context.Fail("Session has ended.");
+            }
         };
     });
 
@@ -365,6 +393,7 @@ builder.Services.AddHttpClient<QwenPitchService>()
 
 
 builder.Services.AddSingleton<JwtService>();
+builder.Services.AddScoped<AuthSessionService>();
 
 // ===============================
 //  Background Jobs

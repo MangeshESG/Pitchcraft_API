@@ -116,7 +116,7 @@ namespace PitchGenApi.Services
         private readonly HttpClient _httpClient;
         private readonly AppDbContext _context;
         private readonly ContactRepository _contactRepository;
-        private readonly string _apiKey;
+        private readonly SupplierApiKeyService _supplierKeys;
         private readonly string _baseUrl;
         private readonly decimal _searchCostPerThousandCalls;
         private readonly string _searchStrategy;
@@ -125,12 +125,13 @@ namespace PitchGenApi.Services
             HttpClient httpClient,
             AppDbContext context,
             ContactRepository contactRepository,
-            IOptions<QwenSettings> options)
+            IOptions<QwenSettings> options,
+            SupplierApiKeyService supplierKeys)
         {
             _httpClient = httpClient;
             _context = context;
             _contactRepository = contactRepository;
-            _apiKey = options.Value.ApiKey;
+            _supplierKeys = supplierKeys;
 
             _baseUrl = string.IsNullOrWhiteSpace(options.Value.BaseUrl)
                 ? "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
@@ -171,7 +172,6 @@ namespace PitchGenApi.Services
             _httpClient.Timeout = TimeSpan.FromMinutes(10);
 
             _httpClient.DefaultRequestHeaders.Clear();
-            _httpClient.DefaultRequestHeaders.Add("Authorization", $"Bearer {_apiKey}");
             _httpClient.DefaultRequestHeaders.Add("Accept", "application/json");
         }
 
@@ -297,7 +297,7 @@ namespace PitchGenApi.Services
                     "application/json"
                 );
 
-                var response = await _httpClient.PostAsync($"{_baseUrl}/chat/completions", httpContent);
+                var response = await _supplierKeys.PostAsync(_httpClient, "qwen", $"{_baseUrl}/chat/completions", httpContent);
                 var responseContent = await response.Content.ReadAsStringAsync();
 
                 if (!response.IsSuccessStatusCode)
@@ -569,7 +569,7 @@ namespace PitchGenApi.Services
                 "application/json"
             );
 
-            var response = await _httpClient.PostAsync($"{_baseUrl}/responses", httpContent);
+            var response = await _supplierKeys.PostAsync(_httpClient, "qwen", $"{_baseUrl}/responses", httpContent);
             var responseContent = await response.Content.ReadAsStringAsync();
 
             if (!response.IsSuccessStatusCode)
@@ -745,7 +745,7 @@ namespace PitchGenApi.Services
                 "application/json"
             );
 
-            var response = await _httpClient.PostAsync($"{_baseUrl}/chat/completions", httpContent);
+            var response = await _supplierKeys.PostAsync(_httpClient, "qwen", $"{_baseUrl}/chat/completions", httpContent);
             var responseContent = await response.Content.ReadAsStringAsync();
 
             if (!response.IsSuccessStatusCode)
@@ -884,7 +884,7 @@ namespace PitchGenApi.Services
                 "application/json"
             );
 
-            var response = await _httpClient.PostAsync($"{_baseUrl}/responses", httpContent);
+            var response = await _supplierKeys.PostAsync(_httpClient, "qwen", $"{_baseUrl}/responses", httpContent);
             var responseContent = await response.Content.ReadAsStringAsync();
 
             if (!response.IsSuccessStatusCode)

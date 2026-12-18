@@ -21,7 +21,7 @@ namespace PitchGenApi.Services
     {
         private readonly HttpClient _httpClient;
         private readonly AppDbContext _context;
-        private readonly string _apiKey;
+        private readonly SupplierApiKeyService _supplierKeys;
         private readonly ContactRepository _contactRepository;
         private readonly IServiceScopeFactory _scopeFactory; // scope factory for DbContext
 
@@ -39,16 +39,15 @@ namespace PitchGenApi.Services
             HttpClient httpClient,
             AppDbContext context,
             ContactRepository contactRepository,
-            IOptions<OpenAISettings> options,
+            SupplierApiKeyService supplierKeys,
             IServiceScopeFactory scopeFactory)
         {
             _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
-            _apiKey = options?.Value?.ApiKey ?? throw new ArgumentNullException(nameof(options));
+            _supplierKeys = supplierKeys;
             _scopeFactory = scopeFactory ?? throw new ArgumentNullException(nameof(scopeFactory));
 
             _httpClient.Timeout = TimeSpan.FromMinutes(5);
             _httpClient.DefaultRequestHeaders.Clear();
-            _httpClient.DefaultRequestHeaders.Add("Authorization", $"Bearer {_apiKey}");
             _httpClient.DefaultRequestHeaders.Add("Accept", "application/json");
             _context = context;
             _contactRepository = contactRepository;
@@ -387,7 +386,7 @@ namespace PitchGenApi.Services
             try
             {
                 var endpoint = "https://api.openai.com/v1/responses";
-                var httpResponse = await _httpClient.PostAsync(endpoint, httpContent);
+                var httpResponse = await _supplierKeys.PostAsync(_httpClient, "openai", endpoint, httpContent);
                 var raw = await httpResponse.Content.ReadAsStringAsync();
 
                 if (!httpResponse.IsSuccessStatusCode)
@@ -816,7 +815,7 @@ namespace PitchGenApi.Services
 
                 try
                 {
-                    var response = await _httpClient.PostAsync("https://api.openai.com/v1/responses", httpContent);
+                    var response = await _supplierKeys.PostAsync(_httpClient, "openai", "https://api.openai.com/v1/responses", httpContent);
                     var raw = await response.Content.ReadAsStringAsync();
 
                     if (!response.IsSuccessStatusCode)

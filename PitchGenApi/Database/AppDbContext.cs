@@ -10,6 +10,20 @@ namespace PitchGenApi.Database
 
         public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
         {
+            foreach (var reply in ChangeTracker.Entries<EmailReplies>()
+                .Where(entry => entry.State == EntityState.Added && entry.Entity.IsAutoReply)
+                .Select(entry => entry.Entity).ToList())
+            {
+                Notifications.Add(new Notification
+                {
+                    ClientId = reply.ClientId,
+                    ContactId = reply.ContactId,
+                    Email = reply.FromEmail ?? "",
+                    Source = nameof(NotificationSource.AutoReply),
+                    CreatedAt = DateTime.UtcNow
+                });
+            }
+
             var clientIds = new HashSet<int>();
             var dataFileIds = new HashSet<int>();
             var segmentIds = new HashSet<int>();
@@ -109,6 +123,10 @@ namespace PitchGenApi.Database
         public DbSet<FinalUserCredit> FinalUserCredit { get; set; }
         public DbSet<UnsubscribedContacts> UnsubscribedContacts { get; set; }
         public DbSet<Notification> Notifications { get; set; }
+        public DbSet<NotificationPreference> NotificationPreferences { get; set; }
+        public DbSet<AuthSession> AuthSessions { get; set; }
+        public DbSet<SupplierAccount> SupplierAccounts { get; set; }
+        public DbSet<SupplierCredentialAudit> SupplierCredentialAudits { get; set; }
         public DbSet<PlaceholderDefinition> PlaceholderDefinitions { get; set; }
         public DbSet<DomainVerification> DomainVerification { get; set; }
         public DbSet<DomainEmailVerification> DomainEmailVerification { get; set; }

@@ -130,19 +130,20 @@ namespace PitchGenApi.Services
         private readonly HttpClient _httpClient;
         private readonly AppDbContext _context;
         private readonly ContactRepository _contactRepository;
-        private readonly string _apiKey;
+        private readonly SupplierApiKeyService _supplierKeys;
         private readonly string _baseUrl;
 
         public DeepSeekPitchService(
             HttpClient httpClient,
             AppDbContext context,
             ContactRepository contactRepository,
-            IOptions<DeepSeekSettings> options)
+            IOptions<DeepSeekSettings> options,
+            SupplierApiKeyService supplierKeys)
         {
             _httpClient = httpClient;
             _context = context;
             _contactRepository = contactRepository;
-            _apiKey = options.Value.ApiKey;
+            _supplierKeys = supplierKeys;
             _baseUrl = string.IsNullOrWhiteSpace(options.Value.BaseUrl)
                 ? "https://api.deepseek.com"
                 : options.Value.BaseUrl.TrimEnd('/');
@@ -150,7 +151,6 @@ namespace PitchGenApi.Services
             _httpClient.Timeout = TimeSpan.FromMinutes(3);
 
             _httpClient.DefaultRequestHeaders.Clear();
-            _httpClient.DefaultRequestHeaders.Add("Authorization", $"Bearer {_apiKey}");
             _httpClient.DefaultRequestHeaders.Add("Accept", "application/json");
         }
 
@@ -287,10 +287,8 @@ namespace PitchGenApi.Services
                     "application/json"
                 );
 
-                var response = await _httpClient.PostAsync(
-                    $"{_baseUrl}/chat/completions",
-                    httpContent
-                );
+                var response = await _supplierKeys.PostAsync(
+                    _httpClient, "deepseek", $"{_baseUrl}/chat/completions", httpContent);
 
                 var responseContent = await response.Content.ReadAsStringAsync();
 
@@ -479,10 +477,8 @@ namespace PitchGenApi.Services
                     "application/json"
                 );
 
-                var response = await _httpClient.PostAsync(
-                    $"{_baseUrl}/v1/responses",
-                    httpContent
-                );
+                var response = await _supplierKeys.PostAsync(
+                    _httpClient, "deepseek", $"{_baseUrl}/v1/responses", httpContent);
 
               var responseContent = await response.Content.ReadAsStringAsync();
 
@@ -803,6 +799,8 @@ namespace PitchGenApi.Services
 
                     using var httpRequest = new HttpRequestMessage(
                         HttpMethod.Post, $"{_baseUrl}/anthropic/v1/messages");
+                    httpRequest.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
+                        "Bearer", await _supplierKeys.GetRequiredKeyAsync("deepseek"));
 
                     // The bearer token on the shared client authenticates here
                     // too; this endpoint additionally requires the Anthropic

@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using PitchGenApi.Database;
+using PitchGenApi.Model;
 
 namespace PitchGenApi.Controllers
 {
@@ -11,6 +12,55 @@ namespace PitchGenApi.Controllers
     {
         private readonly AppDbContext _context;
         public NotificationController(AppDbContext context) => _context = context;
+
+        private static readonly (string Key, string Label)[] Sources =
+        {
+            ("WebsiteContact", "Website contacts"),
+            ("WebsiteContactRepeat", "Repeat website enquiries"),
+            ("UnreadEmails", "Unread emails"),
+            ("Unsubscribes", "Unsubscribes"),
+            ("BounceBack", "Bounce backs"),
+            ("AutoReply", "Auto replies")
+        };
+
+        public record SettingUpdate(string SourceKey, bool IsEnabled, bool VoiceAlertEnabled);
+
+        [HttpGet("settings")]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetSettings([FromQuery] int? clientId)
+        {
+            if (clientId is not > 0) return BadRequest(new { message = "Client ID is required." });
+            var saved = await _context.NotificationPreferences.AsNoTracking()
+                .Where(p => p.ClientId == clientId).ToDictionaryAsync(p => p.SourceKey);
+            return Ok(Sources.Select(source => new
+            {
+                sourceKey = source.Key,
+                label = source.Label,
+                isEnabled = !saved.TryGetValue(source.Key, out var preference) || preference.IsEnabled,
+                voiceAlertEnabled = saved.TryGetValue(source.Key, out preference) && preference.VoiceAlertEnabled
+            }));
+        }
+
+        [HttpPost("settings")]
+        public async Task<IActionResult> UpdateSetting([FromQuery] int? clientId, [FromBody] SettingUpdate update)
+        {
+            var account = await ResolveClientIdAsync(clientId);
+            if (!account.HasValue) return Forbid();
+            if (!Sources.Any(source => source.Key == update.SourceKey))
+                return BadRequest(new { message = "Invalid notification source." });
+
+            var preference = await _context.NotificationPreferences
+                .FirstOrDefaultAsync(p => p.ClientId == account && p.SourceKey == update.SourceKey);
+            if (preference == null)
+            {
+                preference = new NotificationPreference { ClientId = account.Value, SourceKey = update.SourceKey };
+                _context.NotificationPreferences.Add(preference);
+            }
+            preference.IsEnabled = update.IsEnabled;
+            preference.VoiceAlertEnabled = update.VoiceAlertEnabled;
+            await _context.SaveChangesAsync();
+            return NoContent();
+        }
 
         private async Task<int?> ResolveClientIdAsync(int? clientId)
         {
@@ -36,8 +86,21 @@ namespace PitchGenApi.Controllers
         {
             if (clientId is not > 0) return BadRequest(new { message = "Client ID is required." });
             var account = clientId.Value;
+            var disabled = await _context.NotificationPreferences.AsNoTracking()
+                .Where(p => p.ClientId == account && !p.IsEnabled)
+                .Select(p => p.SourceKey).ToListAsync();
             var query = _context.Notifications.AsNoTracking()
                 .Where(n => n.ClientId == account && n.ReadAt == null);
+            if (disabled.Contains("Unsubscribes"))
+                query = query.Where(n => n.Source != "UnsubscribeByToken" && n.Source != "OneClick");
+            if (disabled.Contains("WebsiteContact"))
+                query = query.Where(n => n.Source != "WebsiteContact");
+            if (disabled.Contains("WebsiteContactRepeat"))
+                query = query.Where(n => n.Source != "WebsiteContactRepeat");
+            if (disabled.Contains("BounceBack"))
+                query = query.Where(n => n.Source != "BounceBack");
+            if (disabled.Contains("AutoReply"))
+                query = query.Where(n => n.Source != "AutoReply");
             var unreadCount = await query.CountAsync();
             if (beforeId.HasValue) query = query.Where(n => n.Id < beforeId);
             var rows = await query.OrderByDescending(n => n.Id).Take(21)

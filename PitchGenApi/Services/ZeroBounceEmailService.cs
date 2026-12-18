@@ -44,25 +44,19 @@ namespace PitchGenApi.Services
 
         private readonly HttpClient _httpClient;
         private readonly IConfiguration _configuration;
+        private readonly SupplierApiKeyService _supplierKeys;
         private readonly ILogger<ZeroBounceEmailService> _logger;
 
         public ZeroBounceEmailService(
             HttpClient httpClient,
             IConfiguration configuration,
+            SupplierApiKeyService supplierKeys,
             ILogger<ZeroBounceEmailService> logger)
         {
             _httpClient = httpClient;
             _configuration = configuration;
+            _supplierKeys = supplierKeys;
             _logger = logger;
-        }
-
-        private string? ApiKey
-        {
-            get
-            {
-                var key = _configuration["ZeroBounce:ApiKey"];
-                return string.IsNullOrWhiteSpace(key) ? null : key.Trim();
-            }
         }
 
         private string BaseUrl
@@ -89,7 +83,7 @@ namespace PitchGenApi.Services
             }
         }
 
-        public bool IsConfigured => ApiKey != null;
+        public bool IsConfigured => _supplierKeys.HasKey("zerobounce");
 
         public async Task<ZeroBounceLookupResult> VerifyAsync(
             string email,
@@ -97,12 +91,12 @@ namespace PitchGenApi.Services
             CancellationToken cancellationToken = default)
         {
             var endpoint = BaseUrl + "/validate";
-            var apiKey = ApiKey;
+            var apiKey = await _supplierKeys.GetKeyOrNullAsync("zerobounce", cancellationToken);
 
             if (apiKey == null)
             {
                 var skipped = ZeroBounceLookupResult.Skipped(
-                    "No ZeroBounce:ApiKey is configured, so the address was not verified.");
+                    "ZeroBounce API key is not configured in supplier accounts, so the address was not verified.");
 
                 skipped.Endpoint = endpoint;
                 return skipped;
@@ -193,7 +187,7 @@ namespace PitchGenApi.Services
 
                     _logger.LogWarning(
                         "ZeroBounce refused a validation request: {Error}. " +
-                        "Check ZeroBounce:ApiKey and the account's credit balance.",
+                        "Check the ZeroBounce supplier account key and credit balance.",
                         parsed.Error.Trim());
 
                     return result;
@@ -261,7 +255,7 @@ namespace PitchGenApi.Services
 
         public async Task<int?> GetCreditBalanceAsync(CancellationToken cancellationToken = default)
         {
-            var apiKey = ApiKey;
+            var apiKey = await _supplierKeys.GetKeyOrNullAsync("zerobounce", cancellationToken);
 
             if (apiKey == null)
                 return null;

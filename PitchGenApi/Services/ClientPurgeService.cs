@@ -11,6 +11,8 @@ internal static class ClientPurgeService
     // Modern ClientDetails ownership only. Legacy account tables and shared catalogs have no safe join.
     private static readonly (string Table, string Column)[] DirectChildTables =
     {
+        ("auth_sessions", "ClientId"),
+        ("notification_preferences", "ClientId"),
         ("Notification", "ClientId"),
         ("contact_custom_field_values", "client_id"),
         ("crm_favorite_contacts", "client_id"),
