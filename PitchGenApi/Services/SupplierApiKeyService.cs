@@ -30,7 +30,7 @@ public sealed class SupplierApiKeyService
 
         if (string.IsNullOrEmpty(encrypted)) return null;
 
-        var key = SupplierEncryptionKey.Read(_configuration);
+        var key = await SupplierEncryptionKey.ReadAsync(_db, _configuration, cancellationToken);
 
         var data = Convert.FromBase64String(encrypted);
         if (data.Length < 28) throw new CryptographicException("Invalid supplier credential.");

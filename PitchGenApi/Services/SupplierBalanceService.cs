@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using PitchGenApi.Database;
@@ -42,6 +43,8 @@ public sealed class SupplierBalanceService
             {
                 account.BalanceStatus = response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
                     ? "auth_error" : "error";
+                _logger.LogError("Supplier {Supplier} balance check returned HTTP {StatusCode}.",
+                    slug, (int)response.StatusCode);
             }
             else
             {
@@ -54,10 +57,17 @@ public sealed class SupplierBalanceService
         {
             throw;
         }
+        catch (Exception ex) when (ex is CryptographicException or FormatException
+            || ex is InvalidOperationException && ex.Message.Contains("SUPPLIER_CREDENTIALS_KEY", StringComparison.Ordinal))
+        {
+            account.BalanceStatus = "config_error";
+            _logger.LogError("Supplier {Supplier} balance check cannot decrypt its API key ({ErrorType}).",
+                slug, ex.GetType().Name);
+        }
         catch (Exception ex)
         {
             account.BalanceStatus = "error";
-            _logger.LogWarning("Could not refresh {Supplier} balance ({ErrorType}).", slug, ex.GetType().Name);
+            _logger.LogError("Could not refresh {Supplier} balance ({ErrorType}).", slug, ex.GetType().Name);
         }
 
         account.LastCheckedAt = DateTime.UtcNow;

@@ -82,7 +82,7 @@ public class SupplierAccountsController : ControllerBase
             return BadRequest(new { message = "Login and usage URLs must be HTTPS links." });
 
         byte[] key;
-        try { key = SupplierEncryptionKey.Read(_configuration); }
+        try { key = await SupplierEncryptionKey.ReadAsync(_db, _configuration); }
         catch (InvalidOperationException) { return StatusCode(503, new { message = "Supplier encryption key is not configured." }); }
 
         account.LoginUrl = request.LoginUrl.Trim();
@@ -120,7 +120,7 @@ public class SupplierAccountsController : ControllerBase
         if (encrypted == null) return NotFound();
 
         byte[] key;
-        try { key = SupplierEncryptionKey.Read(_configuration); }
+        try { key = await SupplierEncryptionKey.ReadAsync(_db, _configuration); }
         catch (InvalidOperationException) { return StatusCode(503, new { message = "Supplier encryption key is not configured." }); }
         string value;
         try { value = Decrypt(encrypted, key); }
