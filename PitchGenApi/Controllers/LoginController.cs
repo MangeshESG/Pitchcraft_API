@@ -126,13 +126,13 @@ namespace PitchGenApi.Controllers
 
                 if (user == null)
                 {
-                    return Unauthorized(new { Message = "User not found" });
+                    return Unauthorized(new { Message = "Email does not exist. Please check your email address." });
                 }
                 if (user.IsSuspended) return Unauthorized(new { Message = "This account is suspended." });
 
                 if (!VerifyPassword(dto.password, user.PasswordHash))
                 {
-                    return Unauthorized(new { Message = "Invalid credentials" });
+                    return Unauthorized(new { Message = "Wrong password. Please try again." });
                 }
 
                 Console.WriteLine("Password verified");
@@ -460,10 +460,12 @@ namespace PitchGenApi.Controllers
         [HttpPost("restpass_send-otp")]
         public async Task<IActionResult> SendOtp([FromQuery] string email)
         {
-            var user = await _userRepository.GetUser(email);
-
             if (string.IsNullOrWhiteSpace(email))
                 return BadRequest(new { message = "Email is required." });
+
+            var user = await _userRepository.GetUser(email);
+            if (user == null)
+                return NotFound(new { message = "Email does not exist. Please check your email address." });
 
             var ipAddress = HttpContext.Connection.RemoteIpAddress?.ToString();
             var userAgent = Request.Headers["User-Agent"].ToString();
