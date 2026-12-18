@@ -15,20 +15,19 @@ namespace PitchGenApi.Services
     {
         private readonly HttpClient _httpClient;
         private readonly AppDbContext _context;
-        private readonly string _apiKey;
+        private readonly SupplierApiKeyService _supplierKeys;
         private readonly ContactRepository _contactRepository;
 
         public PitchService(
             HttpClient httpClient,
             AppDbContext context,
-            IOptions<OpenAISettings> openAIOptions, ContactRepository contactRepository)
+            SupplierApiKeyService supplierKeys, ContactRepository contactRepository)
         {
             _httpClient = httpClient;
             _context = context;
-            _apiKey = openAIOptions.Value.ApiKey;
+            _supplierKeys = supplierKeys;
             _contactRepository = contactRepository;
             _httpClient.DefaultRequestHeaders.Clear();
-            _httpClient.DefaultRequestHeaders.Add("Authorization", $"Bearer {_apiKey}");
             _httpClient.DefaultRequestHeaders.Add("Accept", "application/json");
         }
 
@@ -110,7 +109,7 @@ namespace PitchGenApi.Services
 
             try
             {
-                var response = await _httpClient.PostAsync("https://api.openai.com/v1/responses", content);
+                var response = await _supplierKeys.PostAsync(_httpClient, "openai", "https://api.openai.com/v1/responses", content);
                 var json = await response.Content.ReadAsStringAsync();
 
                 if (!response.IsSuccessStatusCode)
@@ -299,7 +298,7 @@ namespace PitchGenApi.Services
 
             try
             {
-                var response = await _httpClient.PostAsync(endpoint, content);
+                var response = await _supplierKeys.PostAsync(_httpClient, "openai", endpoint, content);
 
                 var json = await response.Content.ReadAsStringAsync();
 

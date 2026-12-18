@@ -29,28 +29,22 @@ namespace PitchGenApi.Services
 
         private readonly HttpClient _httpClient;
         private readonly IConfiguration _configuration;
+        private readonly SupplierApiKeyService _supplierKeys;
         private readonly ILogger<HunterEmailService> _logger;
 
         public HunterEmailService(
             HttpClient httpClient,
             IConfiguration configuration,
+            SupplierApiKeyService supplierKeys,
             ILogger<HunterEmailService> logger)
         {
             _httpClient = httpClient;
             _configuration = configuration;
+            _supplierKeys = supplierKeys;
             _logger = logger;
         }
 
-        private string? ApiKey
-        {
-            get
-            {
-                var key = _configuration["Hunter:ApiKey"];
-                return string.IsNullOrWhiteSpace(key) ? null : key.Trim();
-            }
-        }
-
-        public bool IsConfigured => ApiKey != null;
+        public bool IsConfigured => _supplierKeys.HasKey("hunter");
 
         public int ConfidenceThreshold
         {
@@ -70,10 +64,10 @@ namespace PitchGenApi.Services
             HunterLookupRequest request,
             CancellationToken cancellationToken = default)
         {
-            var apiKey = ApiKey;
+            var apiKey = await _supplierKeys.GetKeyOrNullAsync("hunter", cancellationToken);
 
             if (apiKey == null)
-                return HunterLookupResult.Skipped("No Hunter:ApiKey is configured.");
+                return HunterLookupResult.Skipped("Hunter API key is not configured in supplier accounts.");
 
             var result = new HunterLookupResult
             {

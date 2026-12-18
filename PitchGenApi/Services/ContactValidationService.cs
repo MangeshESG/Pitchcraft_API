@@ -153,7 +153,7 @@
         private readonly IConfiguration _configuration;
         private readonly ValidationRunRegistry _runRegistry;
         private readonly ILogger<ContactValidationService> _logger;
-        private readonly string _openAiApiKey;
+        private readonly SupplierApiKeyService _supplierKeys;
 
         public ContactValidationService(
             AppDbContext context,
@@ -164,7 +164,7 @@
             IServiceScopeFactory scopeFactory,
             HttpClient httpClient,
             IConfiguration configuration,
-            IOptions<OpenAISettings> openAiOptions,
+            SupplierApiKeyService supplierKeys,
             ValidationRunRegistry runRegistry,
             ILogger<ContactValidationService> logger)
         {
@@ -178,7 +178,7 @@
             _configuration = configuration;
             _runRegistry = runRegistry;
             _logger = logger;
-            _openAiApiKey = openAiOptions.Value.ApiKey;
+            _supplierKeys = supplierKeys;
         }
 
         /// <summary>
@@ -2216,7 +2216,7 @@
                 HttpMethod.Post,
                 "https://api.openai.com/v1/responses");
 
-            request.Headers.Add("Authorization", $"Bearer {_openAiApiKey}");
+            request.Headers.Add("Authorization", $"Bearer {await _supplierKeys.GetRequiredKeyAsync("openai", cancellationToken)}");
             request.Headers.Add("Accept", "application/json");
             request.Content = new StringContent(
                 JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json");

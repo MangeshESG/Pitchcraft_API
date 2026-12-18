@@ -2745,6 +2745,14 @@ public class InboxEmailSyncService : IInboxEmailSyncService
         };
 
         _context.EmailBounces.Add(bounceEntity);
+        _context.Notifications.Add(new Notification
+        {
+            ClientId = bounceEntity.ClientId,
+            ContactId = bouncedSent?.ContactId,
+            Email = bounceEntity.RecipientEmail ?? bouncedSent?.ToEmail ?? "",
+            Source = nameof(NotificationSource.BounceBack),
+            CreatedAt = DateTime.UtcNow
+        });
 
         if (bouncedSent != null)
         {

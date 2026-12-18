@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace PitchGenApi.Model
 {
-    public enum NotificationSource { UnsubscribeByToken, OneClick, WebsiteContact, WebsiteContactRepeat }
+    public enum NotificationSource { UnsubscribeByToken, OneClick, WebsiteContact, WebsiteContactRepeat, BounceBack, AutoReply }
 
     [System.ComponentModel.DataAnnotations.Schema.Table("Notification")]
     [Index(nameof(UnsubscribedContactId), IsUnique = true)]

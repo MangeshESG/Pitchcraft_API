@@ -14,7 +14,7 @@ namespace PitchGenApi.Interfaces
     /// </summary>
     public interface IZeroBounceEmailService
     {
-        /// <summary>False when no ZeroBounce:ApiKey is configured; the stage is then skipped.</summary>
+        /// <summary>False when no ZeroBounce key is stored in supplier accounts; the stage is then skipped.</summary>
         bool IsConfigured { get; }
 
         /// <summary>

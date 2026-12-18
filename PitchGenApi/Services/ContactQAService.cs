@@ -15,20 +15,19 @@
         private readonly HttpClient _httpClient;
         private readonly AppDbContext _context;
         private readonly ContactRepository _contactRepository;
-        private readonly string _apiKey;
+        private readonly SupplierApiKeyService _supplierKeys;
 
         public ContactQAService(
             HttpClient httpClient,
             AppDbContext context,
             ContactRepository contactRepository,
-            IOptions<OpenAISettings> openAIOptions)
+            SupplierApiKeyService supplierKeys)
         {
             _httpClient = httpClient;
             _context = context;
-            _apiKey = openAIOptions.Value.ApiKey;
+            _supplierKeys = supplierKeys;
             _contactRepository = contactRepository;
             _httpClient.DefaultRequestHeaders.Clear();
-            _httpClient.DefaultRequestHeaders.Add("Authorization", $"Bearer {_apiKey}");
             _httpClient.DefaultRequestHeaders.Add("Accept", "application/json");
         }
 
@@ -262,7 +261,7 @@
             var requestBody = JsonConvert.SerializeObject(requestData);
             var content = new StringContent(requestBody, Encoding.UTF8, "application/json");
 
-            var response = await _httpClient.PostAsync("https://api.openai.com/v1/responses", content);
+            var response = await _supplierKeys.PostAsync(_httpClient, "openai", "https://api.openai.com/v1/responses", content);
             var json = await response.Content.ReadAsStringAsync();
 
             if (!response.IsSuccessStatusCode)
