@@ -989,9 +989,10 @@ namespace PitchGenApi.Controllers
         /// The fields the filter panel can ask about, for the in-memory pass.
         /// The properties are named after the field keys the panel sends,
         /// because the shared filter engine resolves a condition by looking for
-        /// a property of that name on the row.
+        /// a property of that name on the row — the inherited correction
+        /// counts included.
         /// </summary>
-        private sealed class ContactFilterRow
+        private sealed class ContactFilterRow : SuggestionCountFields
         {
             public int id { get; set; }
             public string? full_name { get; set; }
@@ -1132,12 +1133,22 @@ namespace PitchGenApi.Controllers
                 ? await LoadValidationsAsync(clientId, contactIdQuery)
                 : new Dictionary<int, ContactValidation>();
 
+            // Counting a check's corrections means parsing its stored blob per
+            // contact, so it happens only for the checks the filter names -
+            // none, unless the checks and updates strip is asking.
+            var suggestionChecks = ValidationFilterHelper.SuggestionChecksUsed(payload);
+
             foreach (var row in rows)
             {
                 row.hasNotes = notedIds.Contains(row.id);
 
-                if (!validations.TryGetValue(row.id, out var validation))
+                validations.TryGetValue(row.id, out var validationRow);
+                ValidationFilterHelper.FillSuggestionCounts(row, validationRow, suggestionChecks);
+
+                if (validationRow == null)
                     continue;
+
+                var validation = validationRow;
 
                 row.contactFitConfidence = validation.ContactFitConfidence;
                 row.dataIntegrityConfidence = validation.DataIntegrityConfidence;
@@ -5740,6 +5751,9 @@ namespace PitchGenApi.Controllers
                 var validationsForFilter = filtersOnValidation
                     ? await LoadValidationsAsync(dto.ClientId, query.Select(c => c.id))
                     : new Dictionary<int, ContactValidation>();
+                // Only the checks the saved filter names: counting one means
+                // parsing its corrections blob for every contact in the view.
+                var suggestionChecks = ValidationFilterHelper.SuggestionChecksUsed(payload);
                 Console.WriteLine($"[View Contacts Timing] Filter validations ({validationsForFilter.Count}): {queryTimer.ElapsedMilliseconds} ms");
                 queryTimer.Restart();
 
@@ -5793,6 +5807,8 @@ namespace PitchGenApi.Controllers
                         validation?.EmailCheckedAt,
                         validation?.DataEnhancementCheckedAt
                     }.Where(date => date.HasValue).Max();
+                    var suggestionCounts = ValidationFilterHelper.SuggestionCounts(
+                        validation, suggestionChecks);
                     result.Add(new
                     {
                         c.id,
@@ -5824,7 +5840,22 @@ namespace PitchGenApi.Controllers
                         emailValidityConfidence = validation?.EmailValidityConfidence,
                         dataEnhancementConfidence = validation?.DataEnhancementConfidence,
                         isVerified = validation?.IsVerified,
-                        lastChecked
+                        lastChecked,
+                        // Read by the filter only, like the scores above, and
+                        // null unless the filter counts this check's
+                        // corrections. Spelled out one by one because the row
+                        // is anonymous: the engine looks for a property of the
+                        // field's name, so nesting them would hide them.
+                        suggestionCounts.ContactFitPendingSuggestions,
+                        suggestionCounts.ContactFitDecidedSuggestions,
+                        suggestionCounts.DataIntegrityPendingSuggestions,
+                        suggestionCounts.DataIntegrityDecidedSuggestions,
+                        suggestionCounts.LiveContactPendingSuggestions,
+                        suggestionCounts.LiveContactDecidedSuggestions,
+                        suggestionCounts.EmailValidityPendingSuggestions,
+                        suggestionCounts.EmailValidityDecidedSuggestions,
+                        suggestionCounts.DataEnhancementPendingSuggestions,
+                        suggestionCounts.DataEnhancementDecidedSuggestions
                     });
                 }
 
