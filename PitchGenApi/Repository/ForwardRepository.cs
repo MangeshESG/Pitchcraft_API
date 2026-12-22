@@ -244,7 +244,7 @@ namespace PitchGenApi.Repository
                     IsSuccess = true,
                     SentAt = DateTime.UtcNow,
 
-                    TrackingId = trackingid, // NEW THREAD
+                    TrackingId = Guid.NewGuid(),
                     MessageId = newMessageId,
 
                     process_name = "ForwardEmail"
@@ -419,7 +419,7 @@ namespace PitchGenApi.Repository
                     outboxid = tokenData.Id,
                     IsSuccess = true,
                     SentAt = DateTime.UtcNow,
-                    TrackingId = trackingid,
+                    TrackingId = Guid.NewGuid(),
                     MessageId = gmailMessageId,
                     ThreadId = gmailThreadId,
                     process_name = "ForwardEmail"
@@ -635,7 +635,7 @@ namespace PitchGenApi.Repository
 
                     SentAt = DateTime.UtcNow,
 
-                    TrackingId = trackingid,
+                    TrackingId = Guid.NewGuid(),
 
                     process_name = "ForwardEmail"
                 });
