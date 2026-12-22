@@ -2019,7 +2019,7 @@ public class InboxRepository : IInboxRepository
     public async Task<string?> GetLatestEmailTrailAsync(Guid trackingId)
     {
         var latestSent = await _context.EmailLogs
-            .Where(x => x.TrackingId == trackingId)
+            .Where(x => x.TrackingId == trackingId && x.process_name != "ForwardEmail")
             .OrderByDescending(x => x.SentAt)
             .Select(x => new
             {
