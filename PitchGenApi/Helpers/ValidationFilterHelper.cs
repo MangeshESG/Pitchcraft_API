@@ -21,9 +21,17 @@ namespace PitchGenApi.Helpers
     public static class ValidationFilterHelper
     {
         /// <summary>
-        /// The decision fields, and what each one counts: whose corrections it
-        /// looks at, and whether it wants the ones still waiting or the ones
-        /// already accepted or dismissed.
+        /// The correction fields, and whose corrections each one counts.
+        ///
+        /// Two kinds live here. The decision fields — pending and decided —
+        /// say how much of a check's output still asks for a person, and every
+        /// check has a pair. Two checks have more, which say what their
+        /// corrections do rather than where they stand, because their strips
+        /// sort contacts by what the run did to the record where the other
+        /// three sort by score: for the enhancement check, filling a column
+        /// that was empty is new data while proposing a different value for
+        /// one that already held something is a change, and for the email
+        /// check, any correction at all is an address it is putting forward.
         ///
         /// These are counts rather than flags so that a condition can say
         /// "more than none" with the operators the filter engine already has,
@@ -32,20 +40,27 @@ namespace PitchGenApi.Helpers
         /// because a decision changes the count the moment it is made, and a
         /// stored tally would be one more thing to keep in step with the blob
         /// it describes.
+        ///
+        /// The value is the check alone: what the field counts is settled by
+        /// the property it fills, and a second copy of that here would only be
+        /// somewhere for the two to disagree.
         /// </summary>
-        private static readonly Dictionary<string, (string CheckType, bool Decided)> SuggestionFields =
+        private static readonly Dictionary<string, string> SuggestionFields =
             new(StringComparer.OrdinalIgnoreCase)
             {
-                ["contactFitPendingSuggestions"] = (ValidationCheckTypes.ContactFit, false),
-                ["contactFitDecidedSuggestions"] = (ValidationCheckTypes.ContactFit, true),
-                ["dataIntegrityPendingSuggestions"] = (ValidationCheckTypes.DataIntegrity, false),
-                ["dataIntegrityDecidedSuggestions"] = (ValidationCheckTypes.DataIntegrity, true),
-                ["liveContactPendingSuggestions"] = (ValidationCheckTypes.LiveContact, false),
-                ["liveContactDecidedSuggestions"] = (ValidationCheckTypes.LiveContact, true),
-                ["emailValidityPendingSuggestions"] = (ValidationCheckTypes.EmailVerification, false),
-                ["emailValidityDecidedSuggestions"] = (ValidationCheckTypes.EmailVerification, true),
-                ["dataEnhancementPendingSuggestions"] = (ValidationCheckTypes.DataEnhancement, false),
-                ["dataEnhancementDecidedSuggestions"] = (ValidationCheckTypes.DataEnhancement, true),
+                ["contactFitPendingSuggestions"] = ValidationCheckTypes.ContactFit,
+                ["contactFitDecidedSuggestions"] = ValidationCheckTypes.ContactFit,
+                ["dataIntegrityPendingSuggestions"] = ValidationCheckTypes.DataIntegrity,
+                ["dataIntegrityDecidedSuggestions"] = ValidationCheckTypes.DataIntegrity,
+                ["liveContactPendingSuggestions"] = ValidationCheckTypes.LiveContact,
+                ["liveContactDecidedSuggestions"] = ValidationCheckTypes.LiveContact,
+                ["emailValidityPendingSuggestions"] = ValidationCheckTypes.EmailVerification,
+                ["emailValidityDecidedSuggestions"] = ValidationCheckTypes.EmailVerification,
+                ["emailValiditySuggestedEmails"] = ValidationCheckTypes.EmailVerification,
+                ["dataEnhancementPendingSuggestions"] = ValidationCheckTypes.DataEnhancement,
+                ["dataEnhancementDecidedSuggestions"] = ValidationCheckTypes.DataEnhancement,
+                ["dataEnhancementNewDataSuggestions"] = ValidationCheckTypes.DataEnhancement,
+                ["dataEnhancementChangedSuggestions"] = ValidationCheckTypes.DataEnhancement,
             };
 
         public static readonly HashSet<string> FieldKeys = new(
@@ -87,8 +102,8 @@ namespace PitchGenApi.Helpers
             foreach (var cond in Conditions(payload))
             {
                 var field = cond.Field?.Trim() ?? "";
-                if (SuggestionFields.TryGetValue(field, out var meaning))
-                    checks.Add(meaning.CheckType);
+                if (SuggestionFields.TryGetValue(field, out var checkType))
+                    checks.Add(checkType);
             }
 
             return checks;
@@ -111,7 +126,9 @@ namespace PitchGenApi.Helpers
 
             foreach (var checkType in checkTypes)
             {
-                var (pending, decided) = Tally(validation, checkType);
+                var tally = Tally(validation, checkType);
+                var pending = tally.Pending;
+                var decided = tally.Decided;
 
                 switch (ValidationCheckTypes.Normalize(checkType))
                 {
@@ -130,10 +147,13 @@ namespace PitchGenApi.Helpers
                     case ValidationCheckTypes.EmailVerification:
                         row.EmailValidityPendingSuggestions = pending;
                         row.EmailValidityDecidedSuggestions = decided;
+                        row.EmailValiditySuggestedEmails = pending + decided;
                         break;
                     case ValidationCheckTypes.DataEnhancement:
                         row.DataEnhancementPendingSuggestions = pending;
                         row.DataEnhancementDecidedSuggestions = decided;
+                        row.DataEnhancementNewDataSuggestions = tally.NewData;
+                        row.DataEnhancementChangedSuggestions = tally.Changed;
                         break;
                 }
             }
@@ -153,29 +173,38 @@ namespace PitchGenApi.Helpers
         }
 
         /// <summary>
-        /// Waiting and decided, for one check on one contact.
+        /// One check's corrections on one contact, counted four ways.
         ///
         /// Decided means accepted or dismissed, named explicitly rather than
         /// as "not pending", so a status this build has never heard of counts
         /// as still waiting — which is the side that asks a person to look.
+        ///
+        /// New data and changed count the same corrections by what they do:
+        /// a correction whose "current" side is empty is filling a column the
+        /// record left blank, and one with a value there is proposing a
+        /// different one. Both ignore status, because they answer what the
+        /// run found rather than what is left to decide — the pending and
+        /// decided counts answer that, and a strip can ask for both at once.
         /// </summary>
-        private static (int Pending, int Decided) Tally(
+        private static (int Pending, int Decided, int NewData, int Changed) Tally(
             ContactValidation? validation,
             string checkType)
         {
             if (validation == null)
-                return (0, 0);
+                return (0, 0, 0, 0);
 
             var items = ValidationSuggestionJson.Deserialize(
                 validation.SuggestionsJsonFor(checkType));
             if (items.Count == 0)
-                return (0, 0);
+                return (0, 0, 0, 0);
 
             var decided = items.Count(item =>
                 string.Equals(item.Status, ValidationSuggestionStatuses.Accepted, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(item.Status, ValidationSuggestionStatuses.Dismissed, StringComparison.OrdinalIgnoreCase));
 
-            return (items.Count - decided, decided);
+            var newData = items.Count(item => string.IsNullOrWhiteSpace(item.Current));
+
+            return (items.Count - decided, decided, newData, items.Count - newData);
         }
 
         private static IEnumerable<FilterConditionDto> Conditions(FiltersPayload? payload) =>
@@ -203,7 +232,20 @@ namespace PitchGenApi.Helpers
         public int? LiveContactDecidedSuggestions { get; set; }
         public int? EmailValidityPendingSuggestions { get; set; }
         public int? EmailValidityDecidedSuggestions { get; set; }
+
+        /// <summary>
+        /// The email check alone: addresses it put forward for this contact,
+        /// whatever has since been decided about them.
+        /// </summary>
+        public int? EmailValiditySuggestedEmails { get; set; }
         public int? DataEnhancementPendingSuggestions { get; set; }
         public int? DataEnhancementDecidedSuggestions { get; set; }
+
+        /// <summary>
+        /// The enhancement check alone: corrections that fill an empty column,
+        /// and corrections that replace a value the record already held.
+        /// </summary>
+        public int? DataEnhancementNewDataSuggestions { get; set; }
+        public int? DataEnhancementChangedSuggestions { get; set; }
     }
 }

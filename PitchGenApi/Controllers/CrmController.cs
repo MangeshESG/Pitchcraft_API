@@ -5854,8 +5854,11 @@ namespace PitchGenApi.Controllers
                         suggestionCounts.LiveContactDecidedSuggestions,
                         suggestionCounts.EmailValidityPendingSuggestions,
                         suggestionCounts.EmailValidityDecidedSuggestions,
+                        suggestionCounts.EmailValiditySuggestedEmails,
                         suggestionCounts.DataEnhancementPendingSuggestions,
-                        suggestionCounts.DataEnhancementDecidedSuggestions
+                        suggestionCounts.DataEnhancementDecidedSuggestions,
+                        suggestionCounts.DataEnhancementNewDataSuggestions,
+                        suggestionCounts.DataEnhancementChangedSuggestions
                     });
                 }
 
