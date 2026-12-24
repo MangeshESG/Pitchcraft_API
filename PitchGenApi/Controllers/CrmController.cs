@@ -759,6 +759,10 @@ namespace PitchGenApi.Controllers
                 dataEnhancementConfidence = v.DataEnhancementConfidence,
                 dataEnhancementComments = v.DataEnhancementComments,
                 dataEnhancementCheckedAt = v.DataEnhancementCheckedAt,
+                insightsConfidence = v.InsightsConfidence,
+                insightsComments = v.InsightsComments,
+                insightsCheckedAt = v.InsightsCheckedAt,
+                insightsResultJson = v.InsightsResultJson,
                 validationSources = v.SourcesJson,
                 // The raw JSON, parsed in the browser like validationSources is.
                 // Sending these as arrays would make them column candidates in
@@ -1021,6 +1025,10 @@ namespace PitchGenApi.Controllers
             public int? liveContactConfidence { get; set; }
             public int? emailValidityConfidence { get; set; }
             public int? dataEnhancementConfidence { get; set; }
+            public int? insightsConfidence { get; set; }
+            public string? insightsComments { get; set; }
+            public DateTime? insightsCheckedAt { get; set; }
+            public string? insightsResultJson { get; set; }
             public bool? isVerified { get; set; }
             public DateTime? lastChecked { get; set; }
         }
@@ -1155,6 +1163,10 @@ namespace PitchGenApi.Controllers
                 row.liveContactConfidence = validation.LiveContactConfidence;
                 row.emailValidityConfidence = validation.EmailValidityConfidence;
                 row.dataEnhancementConfidence = validation.DataEnhancementConfidence;
+                row.insightsConfidence = validation.InsightsConfidence;
+                row.insightsComments = validation.InsightsComments;
+                row.insightsCheckedAt = validation.InsightsCheckedAt;
+                row.insightsResultJson = validation.InsightsResultJson;
                 row.isVerified = validation.IsVerified;
                 row.lastChecked = new[]
                 {
@@ -5839,6 +5851,10 @@ namespace PitchGenApi.Controllers
                         liveContactConfidence = validation?.LiveContactConfidence,
                         emailValidityConfidence = validation?.EmailValidityConfidence,
                         dataEnhancementConfidence = validation?.DataEnhancementConfidence,
+                        insightsConfidence = validation?.InsightsConfidence,
+                        insightsComments = validation?.InsightsComments,
+                        insightsCheckedAt = validation?.InsightsCheckedAt,
+                        insightsResultJson = validation?.InsightsResultJson,
                         isVerified = validation?.IsVerified,
                         lastChecked,
                         // Read by the filter only, like the scores above, and

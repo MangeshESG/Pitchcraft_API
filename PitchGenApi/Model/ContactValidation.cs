@@ -20,6 +20,18 @@ namespace PitchGenApi.Model
     [Table("contact_validations")]
     public class ContactValidation
     {
+        [Column("insights_confidence")]
+        public int? InsightsConfidence { get; set; }
+
+        [Column("insights_comments")]
+        public string? InsightsComments { get; set; }
+
+        [Column("insights_checked_at")]
+        public DateTime? InsightsCheckedAt { get; set; }
+
+        [Column("insights_result_json")]
+        public string? InsightsResultJson { get; set; }
+
         [Key]
         [Column("id")]
         public int Id { get; set; }

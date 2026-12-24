@@ -384,9 +384,9 @@ namespace PitchGenApi.Database
             {
                 entity.ToTable("enrichment_presets");
                 entity.HasKey(e => e.Id);
-                entity.HasIndex(e => new { e.ClientId, e.Name }).IsUnique();
+                entity.HasIndex(e => new { e.ClientId, e.PresetType, e.Name }).IsUnique();
 
-                entity.HasIndex(e => e.ClientId)
+                entity.HasIndex(e => new { e.ClientId, e.PresetType })
                       .IsUnique()
                       .HasFilter("[is_default] = 1");
             });

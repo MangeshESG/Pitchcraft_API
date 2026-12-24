@@ -12,6 +12,9 @@ namespace PitchGenApi.Interfaces
     /// </summary>
     public interface IContactValidationService
     {
+        Task<(object Fields, string ContactsJson)?> BuildInsightsInputAsync(
+            int clientId, int[] contactIds, string[] fields, CancellationToken cancellationToken);
+
         /// <summary>
         /// Validates the request, reserves the credits and writes the job.
         /// Returns the queued job, or throws <see cref="InvalidOperationException"/>

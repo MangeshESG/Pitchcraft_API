@@ -26,13 +26,19 @@ namespace PitchGenApi.Model
         /// <summary>Audience Assurance: fills or corrects the columns the user picked.</summary>
         public const string DataEnhancement = ValidationCheckTypes.DataEnhancement;
 
+        public const string DeepSeekSearch = "deep_seek_search";
+
+        public const string Insight = "insight";
+
         public static readonly string[] All =
         {
             FindEmail,
             ContactFit,
             DataIntegrity,
             LiveContact,
-            DataEnhancement
+            DataEnhancement,
+            DeepSeekSearch,
+            Insight
         };
 
         public static bool IsKnown(string? key) =>
@@ -61,6 +67,12 @@ namespace PitchGenApi.Model
             LiveContact => (
                 "Employment Match (Audience Assurance)",
                 "Checks against current public evidence whether the person is still at that company in that role. This is the most search-heavy check, so the instruction to reuse evidence across contacts at the same employer is doing real work. Keep the JSON output block intact."),
+            DeepSeekSearch => (
+                "DeepSeek Search (Insights)",
+                "Builds targeted web search queries from contact details, selected fields and user instructions. It returns search evidence for the Insight prompt; it does not decide or generate enrichment values."),
+            Insight => (
+                "Insight (Qwen enrichment)",
+                "Uses contact details and DeepSeek search evidence to return evidence-backed enrichment suggestions in the Data Enhancement output format."),
             _ => (key, "")
         };
 
@@ -100,6 +112,21 @@ namespace PitchGenApi.Model
                 "{target_fields}",
                 "{user_instructions}",
                 "{contacts_json}"
+            },
+            DeepSeekSearch => new[]
+            {
+                "{today_date}",
+                "{target_fields}",
+                "{contacts_json}",
+                "{user_instructions}"
+            },
+            Insight => new[]
+            {
+                "{today_date}",
+                "{target_fields}",
+                "{user_instructions}",
+                "{contacts_json}",
+                "{web_searched_data}"
             },
             _ => Array.Empty<string>()
         };

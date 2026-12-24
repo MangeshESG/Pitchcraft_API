@@ -79,6 +79,16 @@ namespace PitchGenApi.Model
     [Table("enrichment_presets")]
     public class EnrichmentPreset
     {
+        [Column("preset_type")]
+        [MaxLength(20)]
+        public string PresetType { get; set; } = "enrichment";
+
+        [Column("research_scope")]
+        public string? ResearchScope { get; set; }
+
+        [Column("destination_attribute")]
+        public string? DestinationAttribute { get; set; }
+
         [Key]
         [Column("id")]
         public int Id { get; set; }
