@@ -57,6 +57,22 @@
         /// </summary>
         public string CheckType { get; set; } = ValidationCheckTypes.DataEnhancement;
 
+        /// <summary>
+        /// What the preset holds: enrichment, a column selection, or insights,
+        /// a research question. A different axis to <see cref="CheckType"/>,
+        /// which says which run reads it.
+        /// </summary>
+        public string PresetType { get; set; } = "enrichment";
+
+        /// <summary>
+        /// Insights only: whether the question is about the contact or about
+        /// their organisation.
+        /// </summary>
+        public string? ResearchScope { get; set; }
+
+        /// <summary>Insights only: where the answer is written.</summary>
+        public string? DestinationAttribute { get; set; }
+
         public string Name { get; set; } = "";
 
         /// <summary>What the preset does, shown to the user beside it.</summary>
@@ -89,6 +105,27 @@
         /// written for, so a save can never move one between dropdowns.
         /// </summary>
         public string? CheckType { get; set; }
+
+        /// <summary>
+        /// What the new preset holds: <c>enrichment</c> or <c>insights</c>.
+        /// Omitted means enrichment, which is what every preset was before
+        /// insights had any. Read only when creating, for the same reason
+        /// <see cref="CheckType"/> is: an existing preset keeps the kind it
+        /// was written for, so a save can never turn one into the other.
+        /// </summary>
+        public string? PresetType { get; set; }
+
+        /// <summary>
+        /// Insights only: <c>contact</c> or <c>organisation</c>. Anything else
+        /// is stored as organisation.
+        /// </summary>
+        public string? ResearchScope { get; set; }
+
+        /// <summary>
+        /// Insights only, and required there: the attribute the answer is
+        /// written to.
+        /// </summary>
+        public string? DestinationAttribute { get; set; }
 
         /// <summary>
         /// The account saving the preset. A system preset is stored without

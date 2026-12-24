@@ -1,5 +1,6 @@
 ﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Data.SqlClient;
 using Newtonsoft.Json;
 using PitchGenApi.Background;
 using PitchGenApi.Database;
@@ -27,19 +28,22 @@ namespace PitchGenApi.Controllers
         private readonly IValidationSettingsService _validationSettings;
         private readonly ValidationRunnerDiagnostics _runnerDiagnostics;
         private readonly IServiceScopeFactory _scopeFactory;
+        private readonly ILogger<ContactValidationController> _logger;
 
         public ContactValidationController(
             AppDbContext context,
             IContactValidationService validationService,
             IValidationSettingsService validationSettings,
             ValidationRunnerDiagnostics runnerDiagnostics,
-            IServiceScopeFactory scopeFactory)
+            IServiceScopeFactory scopeFactory,
+            ILogger<ContactValidationController> logger)
         {
             _context = context;
             _validationService = validationService;
             _validationSettings = validationSettings;
             _runnerDiagnostics = runnerDiagnostics;
             _scopeFactory = scopeFactory;
+            _logger = logger;
         }
 
         // =============================================================
@@ -449,6 +453,46 @@ namespace PitchGenApi.Controllers
         /// <summary>Matches the description column.</summary>
         private const int MaxPresetDescriptionLength = 500;
 
+        /// <summary>Matches the name column.</summary>
+        private const int MaxPresetNameLength = 200;
+
+        /// <summary>Matches the destination_attribute column.</summary>
+        private const int MaxDestinationAttributeLength = 200;
+
+        /// <summary>
+        /// The two shapes a row in this table can take: the enrich panel's
+        /// column selection with an instruction, and an insights research
+        /// question with one attribute to write its answer to.
+        /// </summary>
+        /// <remarks>
+        /// A second axis to <see cref="EnrichmentPreset.CheckType"/> rather
+        /// than a replacement for it. The type says what the preset holds; the
+        /// check says which run reads it. A Data Integrity preset has the
+        /// enrichment shape - columns and an instruction - so it is stored
+        /// under that type and told apart by its check, and an insights preset
+        /// keeps the default check, which no insights run looks at. Every
+        /// list, name clash and default is scoped by both, so the dropdowns
+        /// the panels show cannot bleed into one another.
+        /// </remarks>
+        private const string EnrichmentPresetType = "enrichment";
+
+        private const string InsightsPresetType = "insights";
+
+        /// <summary>
+        /// The type a request is asking about, or null if it named one that
+        /// does not exist. Omitted means enrichment: that is what every row
+        /// was before insights presets, and a caller that asks for no type has
+        /// to keep getting the list it used to.
+        /// </summary>
+        private static string? NormalizePresetType(string? presetType)
+        {
+            if (string.IsNullOrWhiteSpace(presetType)) return EnrichmentPresetType;
+
+            var trimmed = presetType.Trim().ToLowerInvariant();
+
+            return trimmed is EnrichmentPresetType or InsightsPresetType ? trimmed : null;
+        }
+
         /// <summary>
         /// Whether the account making the call is an admin. System presets are
         /// shared by every client, so the panel hiding their Edit and Delete
@@ -463,10 +507,16 @@ namespace PitchGenApi.Controllers
         [HttpGet("presets")]
         public async Task<IActionResult> GetPresets(
             [FromQuery] int clientId,
-            [FromQuery] string? checkType = null)
+            [FromQuery] string? checkType = null,
+            [FromQuery] string? presetType = null)
         {
             if (clientId <= 0)
                 return BadRequest(new { success = false, message = "clientId must be greater than 0." });
+
+            var forType = NormalizePresetType(presetType);
+
+            if (forType == null)
+                return BadRequest(new { success = false, message = "Unknown preset type." });
 
             // Omitted means enrichment: that is what every preset was before
             // the integrity check had any, and an older panel that asks for
@@ -489,7 +539,9 @@ namespace PitchGenApi.Controllers
             // client of their own and belong to everybody.
             var rows = await _context.enrichment_presets
                 .AsNoTracking()
-                .Where(p => p.CheckType == forCheck && (p.ClientId == clientId || p.IsSystem))
+                .Where(p => p.PresetType == forType &&
+                            p.CheckType == forCheck &&
+                            (p.ClientId == clientId || p.IsSystem))
                 // Default first, then the admin-maintained presets, then the
                 // account's own - each alphabetical. The panel preselects the
                 // default and the rest read as a plain list.
@@ -510,31 +562,23 @@ namespace PitchGenApi.Controllers
             if (string.IsNullOrWhiteSpace(dto.Name))
                 return BadRequest(new { success = false, message = "Give the preset a name." });
 
-            // Duplicates would make the chips lie about how many columns a run
-            // covers, and the ceiling is the run's, not this endpoint's.
-            var fields = (dto.Fields ?? new List<string>())
-                .Select(f => f?.Trim() ?? "")
-                .Where(f => f.Length > 0)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var name = dto.Name.Trim();
 
-            if (fields.Count == 0)
-                return BadRequest(new { success = false, message = "Pick at least one column before saving a preset." });
-
-            if (fields.Count > MaxPresetFields)
+            if (name.Length > MaxPresetNameLength)
             {
                 return BadRequest(new
                 {
                     success = false,
-                    message = $"A preset can hold at most {MaxPresetFields} columns."
+                    message = $"A preset name can be at most {MaxPresetNameLength} characters."
                 });
             }
 
-            var name = dto.Name.Trim();
-
             // The preset being overwritten, if any. Fetched before the admin
             // check, because editing a system preset needs the same rights as
-            // creating one however the request is dressed.
+            // creating one however the request is dressed. Fetched before the
+            // rest of the validation too: what this preset is allowed to leave
+            // out depends on the kind it already is, not on the kind the
+            // request claims.
             var existing = dto.Id > 0
                 ? await _context.enrichment_presets.FirstOrDefaultAsync(p => p.Id == dto.Id)
                 : null;
@@ -542,10 +586,18 @@ namespace PitchGenApi.Controllers
             if (dto.Id > 0 && existing == null)
                 return NotFound(new { success = false, message = "That preset no longer exists." });
 
-            // An existing preset keeps the check it was written for. The
-            // fields mean different things to the two checks - one fills a
-            // column, the other judges it - so a save that could move a preset
-            // between them would be a save that silently rewrites what it does.
+            // An existing preset keeps the kind and the check it was written
+            // for. The fields mean something different to each one - this
+            // fills a column, that judges it, the other is not a column list
+            // at all - so a save that could move a preset between them would
+            // be a save that silently rewrites what it does.
+            var forType = existing?.PresetType is { Length: > 0 } storedType
+                ? NormalizePresetType(storedType)
+                : NormalizePresetType(dto.PresetType);
+
+            if (forType == null)
+                return BadRequest(new { success = false, message = "Unknown preset type." });
+
             var forCheck = existing?.CheckType is { Length: > 0 } stored
                 ? ValidationCheckTypes.Normalize(stored)
                 : ValidationCheckTypes.Normalize(
@@ -559,6 +611,58 @@ namespace PitchGenApi.Controllers
                 {
                     success = false,
                     message = "That check does not take presets."
+                });
+            }
+
+            var destination = dto.DestinationAttribute?.Trim();
+
+            // An insights preset is a question and somewhere to put the
+            // answer. Missing either, it is a saved row no run could do
+            // anything with - so both are required where a column list is not.
+            if (forType == InsightsPresetType)
+            {
+                if (string.IsNullOrWhiteSpace(dto.Instructions))
+                {
+                    return BadRequest(new
+                    {
+                        success = false,
+                        message = "Add the research question this preset asks."
+                    });
+                }
+
+                if (string.IsNullOrWhiteSpace(destination) ||
+                    destination.Length > MaxDestinationAttributeLength)
+                {
+                    return BadRequest(new
+                    {
+                        success = false,
+                        message =
+                            "Name an attribute of up to " +
+                            $"{MaxDestinationAttributeLength} characters for the answer to be " +
+                            "written to."
+                    });
+                }
+            }
+
+            // Duplicates would make the chips lie about how many columns a run
+            // covers, and the ceiling is the run's, not this endpoint's.
+            var fields = (dto.Fields ?? new List<string>())
+                .Select(f => f?.Trim() ?? "")
+                .Where(f => f.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            // Not asked of an insights preset: its one output is the
+            // destination attribute, and its column list is stored empty.
+            if (forType == EnrichmentPresetType && fields.Count == 0)
+                return BadRequest(new { success = false, message = "Pick at least one column before saving a preset." });
+
+            if (fields.Count > MaxPresetFields)
+            {
+                return BadRequest(new
+                {
+                    success = false,
+                    message = $"A preset can hold at most {MaxPresetFields} columns."
                 });
             }
 
@@ -583,7 +687,8 @@ namespace PitchGenApi.Controllers
             // dropdown, where two identical names say nothing about which is
             // which.
             var clash = await _context.enrichment_presets
-                .AnyAsync(p => p.CheckType == forCheck &&
+                .AnyAsync(p => p.PresetType == forType &&
+                               p.CheckType == forCheck &&
                                (p.IsSystem || p.ClientId == dto.ClientId) &&
                                p.Name == name &&
                                p.Id != dto.Id);
@@ -623,6 +728,7 @@ namespace PitchGenApi.Controllers
                 preset = new EnrichmentPreset
                 {
                     ClientId = wantsSystem ? null : dto.ClientId,
+                    PresetType = forType,
                     CheckType = forCheck,
                     IsSystem = wantsSystem,
                     Name = name,
@@ -637,21 +743,86 @@ namespace PitchGenApi.Controllers
                 _context.enrichment_presets.Add(preset);
             }
 
+            // Written after the common fields because for this kind they
+            // replace two of them: the column list is not a column list, and
+            // the answer needs a column of its own to land in.
+            if (forType == InsightsPresetType)
+            {
+                preset.FieldsJson = "[]";
+                preset.ResearchScope = dto.ResearchScope == "contact" ? "contact" : "organisation";
+                preset.DestinationAttribute = destination;
+            }
+
             if (dto.IsDefault)
                 await ClearOtherPresetDefaultsAsync(preset.ClientId, preset);
 
             preset.IsDefault = dto.IsDefault;
 
-            await _context.SaveChangesAsync();
+            try
+            {
+                await _context.SaveChangesAsync();
+            }
+            catch (DbUpdateException ex) when (ex.InnerException is SqlException sql)
+            {
+                // Both unique indexes on this table have to take preset_type
+                // and check_type in. On a database where they do not, two
+                // presets of different kinds sharing a name collide, and what
+                // SQL Server says about it names neither column - so the
+                // likely cause is named here rather than returned as a 500
+                // with nothing in it.
+                _logger.LogWarning(
+                    "Preset save failed for kind {PresetType} and check {CheckType}. " +
+                    "SQL error {SqlError}, trace {TraceId}.",
+                    forType, forCheck, sql.Number, HttpContext.TraceIdentifier);
+
+                if (sql.Number is 2601 or 2627)
+                {
+                    return Conflict(new
+                    {
+                        success = false,
+                        message =
+                            "A conflicting preset already exists. If the name is free in the " +
+                            "list you are looking at, check that the unique indexes on " +
+                            "enrichment_presets include preset_type and check_type.",
+                        sqlError = sql.Number
+                    });
+                }
+
+                if (sql.Number is 8152 or 2628)
+                {
+                    return BadRequest(new
+                    {
+                        success = false,
+                        message = "One of the preset's values is too long for its column.",
+                        sqlError = sql.Number
+                    });
+                }
+
+                return StatusCode(500, new
+                {
+                    success = false,
+                    message = "The database rejected the preset save.",
+                    sqlError = sql.Number,
+                    traceId = HttpContext.TraceIdentifier
+                });
+            }
 
             return Ok(new { success = true, preset = ToDto(preset) });
         }
 
         [HttpPost("presets/set-default")]
-        public async Task<IActionResult> SetDefaultPreset([FromQuery] int clientId, [FromQuery] int presetId)
+        public async Task<IActionResult> SetDefaultPreset(
+            [FromQuery] int clientId,
+            [FromQuery] int presetId,
+            [FromQuery] string? presetType = null)
         {
+            // The id already says which row this is, so the kind is only a
+            // guard against a panel promoting a default in a list it is not
+            // showing. Omitted it guards nothing, which is what the callers
+            // that have one list to worry about send.
             var preset = await _context.enrichment_presets
                 .FirstOrDefaultAsync(p => p.Id == presetId &&
+                                          (presetType == null || p.PresetType == presetType) &&
                                           (p.ClientId == clientId || p.IsSystem));
 
             if (preset == null)
@@ -676,10 +847,15 @@ namespace PitchGenApi.Controllers
         }
 
         [HttpPost("presets/delete/{id}")]
-        public async Task<IActionResult> DeletePreset(int id, [FromQuery] int clientId)
+        public async Task<IActionResult> DeletePreset(
+            int id,
+            [FromQuery] int clientId,
+            [FromQuery] string? presetType = null)
         {
             var preset = await _context.enrichment_presets
-                .FirstOrDefaultAsync(p => p.Id == id && (p.ClientId == clientId || p.IsSystem));
+                .FirstOrDefaultAsync(p => p.Id == id &&
+                                          (presetType == null || p.PresetType == presetType) &&
+                                          (p.ClientId == clientId || p.IsSystem));
 
             if (preset == null)
                 return NotFound(new { success = false, message = "That preset no longer exists." });
@@ -713,13 +889,17 @@ namespace PitchGenApi.Controllers
             // account, and one among the system presets, which stands in for
             // an account that has not chosen its own.
             //
-            // And one per check. The two lists are separate dropdowns, so an
-            // account picking a default integrity preset must not clear the
+            // And one per kind and per check. Each is a separate dropdown, so
+            // an account picking a default integrity preset must not clear the
             // enrichment default it chose last week.
             var check = keeping.CheckType;
+            var type = keeping.PresetType;
 
             var others = await _context.enrichment_presets
-                .Where(p => p.ClientId == clientId && p.CheckType == check && p.IsDefault)
+                .Where(p => p.ClientId == clientId &&
+                            p.PresetType == type &&
+                            p.CheckType == check &&
+                            p.IsDefault)
                 .ToListAsync();
 
             foreach (var other in others.Where(o => !ReferenceEquals(o, keeping)))
@@ -745,6 +925,11 @@ namespace PitchGenApi.Controllers
             return new EnrichmentPresetDto
             {
                 Id = preset.Id,
+                PresetType = string.IsNullOrWhiteSpace(preset.PresetType)
+                    ? EnrichmentPresetType
+                    : preset.PresetType,
+                ResearchScope = preset.ResearchScope,
+                DestinationAttribute = preset.DestinationAttribute,
                 CheckType = string.IsNullOrWhiteSpace(preset.CheckType)
                     ? ValidationCheckTypes.DataEnhancement
                     : preset.CheckType,
