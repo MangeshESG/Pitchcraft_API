@@ -99,33 +99,6 @@ namespace PitchGenApi.Model
     /// The default on the column is what makes the ALTER safe on a table with
     /// rows in it: every preset that existed before this was an enrichment
     /// preset, which is exactly what it says.
-    ///
-    /// Insights presets share the table as well, told apart by preset_type,
-    /// and carry two columns of their own. On a database that predates them:
-    ///
-    ///   ALTER TABLE dbo.enrichment_presets
-    ///       ADD preset_type           NVARCHAR(40)  NOT NULL
-    ///               CONSTRAINT DF_enrichment_presets_type DEFAULT N'enrichment',
-    ///           research_scope        NVARCHAR(20)  NULL,
-    ///           destination_attribute NVARCHAR(200) NULL;
-    ///
-    ///   DROP INDEX UX_enrichment_presets_client_name    ON dbo.enrichment_presets;
-    ///   DROP INDEX UX_enrichment_presets_client_default ON dbo.enrichment_presets;
-    ///
-    ///   CREATE UNIQUE INDEX UX_enrichment_presets_client_name
-    ///       ON dbo.enrichment_presets (client_id, preset_type, check_type, name);
-    ///   CREATE UNIQUE INDEX UX_enrichment_presets_client_default
-    ///       ON dbo.enrichment_presets (client_id, preset_type, check_type)
-    ///       WHERE is_default = 1;
-    ///
-    /// preset_type belongs in both indexes for the reason check_type does: an
-    /// insights preset and an enrichment preset of the same name are two
-    /// different things, and an account picks a default for each list it is
-    /// shown rather than one across all of them.
-    ///
-    /// Where the check_type ALTER has already run, only the three columns
-    /// above are new - the index statements are the same two, rewritten to
-    /// take preset_type in as well, and are safe to run again on top.
     /// </summary>
     [Table("enrichment_presets")]
     public class EnrichmentPreset
@@ -154,43 +127,6 @@ namespace PitchGenApi.Model
         [Column("check_type")]
         [MaxLength(40)]
         public string CheckType { get; set; } = ValidationCheckTypes.DataEnhancement;
-
-        /// <summary>
-        /// What shape the preset is: <c>enrichment</c>, a column selection with
-        /// an instruction, or <c>insights</c>, a research question with one
-        /// attribute to write its answer to.
-        /// </summary>
-        /// <remarks>
-        /// A different axis to <see cref="CheckType"/>, which says which run
-        /// reads the preset rather than what it holds. A Data Integrity preset
-        /// has the enrichment shape, so it is stored under that type and told
-        /// apart by its check; an insights preset keeps the default check,
-        /// which no insights run looks at. Both columns scope every list, name
-        /// clash and default, so the dropdowns cannot bleed into one another.
-        ///
-        /// Like check_type, a row without one is an enrichment preset: that is
-        /// what the column defaults to and what every row held before.
-        /// </remarks>
-        [Column("preset_type")]
-        [MaxLength(40)]
-        public string PresetType { get; set; } = "enrichment";
-
-        /// <summary>
-        /// Whether an insights question is asked about the contact or about
-        /// the organisation they work for. Null on every other kind of preset.
-        /// </summary>
-        [Column("research_scope")]
-        [MaxLength(20)]
-        public string? ResearchScope { get; set; }
-
-        /// <summary>
-        /// The attribute an insights answer is written to. Null on every other
-        /// kind of preset, which write to the columns named in
-        /// <see cref="FieldsJson"/> instead.
-        /// </summary>
-        [Column("destination_attribute")]
-        [MaxLength(200)]
-        public string? DestinationAttribute { get; set; }
 
         [Column("name")]
         [MaxLength(200)]
