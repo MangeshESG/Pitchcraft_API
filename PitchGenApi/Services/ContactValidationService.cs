@@ -41,12 +41,6 @@
         private const int MaxEnhancementFields = 25;
 
         /// <summary>
-        /// The user's own instruction, capped. It is pasted into every batch's
-        /// prompt, so an essay here is paid for once per batch for the whole
-        /// run; four thousand characters is several paragraphs.
-        /// </summary>
-        private const int MaxInstructionLength = 4000;
-
         /// <summary>
         /// How long one batch may wait on a provider before it is abandoned.
         ///
@@ -392,18 +386,44 @@
             string? targetFieldsJson = null;
             string? instructions = null;
 
-            if (ValidationCheckTypes.RequiresFields(checkType))
+            if (ValidationCheckTypes.AcceptsFields(checkType))
             {
+                // The integrity check narrows a subject it already has; the
+                // enhancement check is given its subject here. The difference
+                // shows up twice below: in what an empty pick means, and in
+                // whether the account's own attributes are on offer at all.
+                var narrowsTheRecord = checkType == ValidationCheckTypes.DataIntegrity;
+
                 // Resolved here rather than at the model, for the same reason
                 // the brief is: a run pointed at a column this client does not
                 // have should be refused while someone is looking at the panel,
                 // not discovered after it has spent their credits.
-                var customFields = await _context.crm_custom_fields
-                    .AsNoTracking()
-                    .Where(field => field.client_id == request.ClientId)
-                    .ToListAsync();
+                //
+                // Not loaded for the integrity check: it judges the standard
+                // record, so a custom attribute is not something it can have
+                // an opinion about, and a key naming one is dropped by Build
+                // against this empty list.
+                var customFields = narrowsTheRecord
+                    ? new List<CrmCustomField>()
+                    : await _context.crm_custom_fields
+                        .AsNoTracking()
+                        .Where(field => field.client_id == request.ClientId)
+                        .ToListAsync();
 
                 var fieldSet = EnhancementFieldSet.Build(request.Fields, customFields);
+
+                if (fieldSet.IsEmpty && narrowsTheRecord)
+                {
+                    // Nothing ticked is not an empty question for this check -
+                    // it is the whole record, which is exactly what the check
+                    // looked at before it could be narrowed at all. Stored as
+                    // the full list rather than as nothing, so the run says
+                    // what it covered and a column added later cannot change
+                    // the meaning of a run that has already happened.
+                    fieldSet = EnhancementFieldSet.Build(
+                        DataEnhancementFields.SystemFields.Select(field => field.Key),
+                        null);
+                }
 
                 if (fieldSet.IsEmpty)
                 {
@@ -422,10 +442,10 @@
                 targetFieldsJson = JsonConvert.SerializeObject(
                     fieldSet.Fields.Select(field => field.Key));
 
+                // Not capped: the instruction is pasted into every batch's
+                // prompt, so a long one costs more per run, but the user —
+                // usually an admin editing a preset — decides how long it is.
                 instructions = request.Instructions?.Trim();
-
-                if (instructions?.Length > MaxInstructionLength)
-                    instructions = instructions[..MaxInstructionLength];
             }
 
             string? modelName = null;
@@ -1006,7 +1026,7 @@
             // The columns this run was pointed at, the sentence the user added,
             // and what each contact already holds in those columns. Null for
             // the four checks whose subject is fixed.
-            var enhancement = ValidationCheckTypes.RequiresFields(job.CheckType)
+            var enhancement = ValidationCheckTypes.AcceptsFields(job.CheckType)
                 ? await LoadEnhancementContextAsync(job, contacts, cancellationToken)
                 : null;
 
@@ -1496,7 +1516,7 @@
             string companyIntelligence,
             string contactsJson,
             EnhancementContext? enhancement = null) =>
-            template
+            WithScopeSections(template, enhancement)
                 .Replace("{brief}", string.IsNullOrWhiteSpace(brief) ? "(no brief supplied)" : brief)
                 .Replace("{duplicate_flags}",
                     string.IsNullOrWhiteSpace(duplicateFlags)
@@ -1517,6 +1537,42 @@
                         ? "(no extra instruction - follow the rules above as they stand)"
                         : enhancement!.Instructions)
                 .Replace("{contacts_json}", contactsJson);
+
+        /// <summary>
+        /// Makes sure a prompt about to be handed a column list and a user
+        /// instruction has somewhere to put them.
+        ///
+        /// The enhancement prompt was written around both placeholders. The
+        /// integrity prompt was not: it predates being pointed at columns at
+        /// all, and it is an admin-edited row in the database rather than a
+        /// string in this file, so it cannot be fixed from here. Appending the
+        /// sections is the difference between a user's pick reaching the model
+        /// and being dropped on the floor - and an admin who later writes
+        /// {target_fields} into the prompt itself gets their placement instead
+        /// of this one, because nothing is appended once it is there.
+        /// </summary>
+        private static string WithScopeSections(string template, EnhancementContext? enhancement)
+        {
+            if (enhancement == null) return template;
+
+            var text = template ?? "";
+
+            if (!text.Contains("{target_fields}", StringComparison.Ordinal))
+            {
+                text += "\n\nCOLUMNS TO CHECK\n" +
+                        "Judge only the columns listed here, and return a suggestion for none but these. " +
+                        "Read the rest of the record for context where it helps - a column that is not " +
+                        "listed may be evidence, but it is never the subject.\n" +
+                        "{target_fields}";
+            }
+
+            if (!text.Contains("{user_instructions}", StringComparison.Ordinal))
+            {
+                text += "\n\nEXTRA INSTRUCTION FROM THE USER\n{user_instructions}";
+            }
+
+            return text;
+        }
 
         /// <summary>
         /// The columns this run was pointed at, one per line, as the prompt

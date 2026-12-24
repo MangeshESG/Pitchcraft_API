@@ -74,12 +74,32 @@
             Normalize(checkType) != EmailVerification;
 
         /// <summary>
-        /// Whether the check is told at run time which columns to work on.
-        /// Only data enhancement is - the other four have a fixed subject, and
-        /// a field list sent with one of them is ignored rather than obeyed.
+        /// Whether the check cannot run without being told which columns to
+        /// work on. Only data enhancement: it has no subject of its own, so a
+        /// run with no columns is not a narrower question but an empty one.
         /// </summary>
         public static bool RequiresFields(string checkType) =>
             Normalize(checkType) == DataEnhancement;
+
+        /// <summary>
+        /// Whether the check may be pointed at a chosen set of columns, and
+        /// given a sentence of the user's own alongside them.
+        ///
+        /// Wider than <see cref="RequiresFields"/>, and the difference is what
+        /// an empty list means. Data enhancement must be given columns. The
+        /// integrity check has a subject already — the record as supplied —
+        /// so a list only narrows it, and no list at all means the whole
+        /// record, which is what it checked before it could be narrowed.
+        ///
+        /// The other three are fixed: a field list sent with one of them is
+        /// ignored rather than obeyed.
+        /// </summary>
+        public static bool AcceptsFields(string checkType) => Normalize(checkType) switch
+        {
+            DataEnhancement => true,
+            DataIntegrity => true,
+            _ => false
+        };
 
         /// <summary>
         /// Whether the check needs live web evidence.

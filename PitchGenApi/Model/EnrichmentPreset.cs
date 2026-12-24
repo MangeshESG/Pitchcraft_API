@@ -75,6 +75,30 @@ namespace PitchGenApi.Model
     /// Until the ALTER has run, GET presets returns a 500 naming the three
     /// columns - the query EF writes selects every mapped column, so one
     /// missing column fails the whole endpoint rather than one field.
+    ///
+    /// Presets for the Data Integrity check share this table, told apart by
+    /// check_type. On a database that predates them:
+    ///
+    ///   ALTER TABLE dbo.enrichment_presets
+    ///       ADD check_type NVARCHAR(40) NOT NULL
+    ///           CONSTRAINT DF_enrichment_presets_check DEFAULT N'data_enhancement';
+    ///
+    ///   DROP INDEX UX_enrichment_presets_client_name    ON dbo.enrichment_presets;
+    ///   DROP INDEX UX_enrichment_presets_client_default ON dbo.enrichment_presets;
+    ///
+    ///   CREATE UNIQUE INDEX UX_enrichment_presets_client_name
+    ///       ON dbo.enrichment_presets (client_id, check_type, name);
+    ///   CREATE UNIQUE INDEX UX_enrichment_presets_client_default
+    ///       ON dbo.enrichment_presets (client_id, check_type) WHERE is_default = 1;
+    ///
+    /// Both indexes have to take check_type in: without it the first integrity
+    /// preset an account saves collides with the enhancement preset of the
+    /// same name, and one account could hold only one default across both
+    /// checks rather than one for each.
+    ///
+    /// The default on the column is what makes the ALTER safe on a table with
+    /// rows in it: every preset that existed before this was an enrichment
+    /// preset, which is exactly what it says.
     /// </summary>
     [Table("enrichment_presets")]
     public class EnrichmentPreset
@@ -89,6 +113,20 @@ namespace PitchGenApi.Model
         /// </summary>
         [Column("client_id")]
         public int? ClientId { get; set; }
+
+        /// <summary>
+        /// Which check this preset configures - a <see cref="ValidationCheckTypes"/>
+        /// key, and only one of the checks that takes columns.
+        ///
+        /// The table started as the enrichment panel's alone, so a row without
+        /// one is an enhancement preset: that is what the column defaults to
+        /// and what every row held before the integrity check gained presets
+        /// of its own. The two sets never mix in a dropdown — the lists, the
+        /// name clash and the one-default rule are all scoped by this column.
+        /// </summary>
+        [Column("check_type")]
+        [MaxLength(40)]
+        public string CheckType { get; set; } = ValidationCheckTypes.DataEnhancement;
 
         [Column("name")]
         [MaxLength(200)]

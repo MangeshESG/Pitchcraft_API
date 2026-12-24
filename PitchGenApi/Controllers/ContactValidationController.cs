@@ -446,9 +446,6 @@ namespace PitchGenApi.Controllers
         /// </summary>
         private const int MaxPresetFields = 25;
 
-        /// <summary>Matches the run's own truncation point.</summary>
-        private const int MaxPresetInstructionLength = 4000;
-
         /// <summary>Matches the description column.</summary>
         private const int MaxPresetDescriptionLength = 500;
 
@@ -464,16 +461,35 @@ namespace PitchGenApi.Controllers
                 .AnyAsync(client => client.Id == clientId && client.IsAdmin);
 
         [HttpGet("presets")]
-        public async Task<IActionResult> GetPresets([FromQuery] int clientId)
+        public async Task<IActionResult> GetPresets(
+            [FromQuery] int clientId,
+            [FromQuery] string? checkType = null)
         {
             if (clientId <= 0)
                 return BadRequest(new { success = false, message = "clientId must be greater than 0." });
+
+            // Omitted means enrichment: that is what every preset was before
+            // the integrity check had any, and an older panel that asks for
+            // none must keep getting exactly the list it used to.
+            var forCheck = ValidationCheckTypes.Normalize(
+                string.IsNullOrWhiteSpace(checkType)
+                    ? ValidationCheckTypes.DataEnhancement
+                    : checkType);
+
+            if (!ValidationCheckTypes.AcceptsFields(forCheck))
+            {
+                return BadRequest(new
+                {
+                    success = false,
+                    message = "That check does not take presets."
+                });
+            }
 
             // The account's own presets plus the system ones, which have no
             // client of their own and belong to everybody.
             var rows = await _context.enrichment_presets
                 .AsNoTracking()
-                .Where(p => p.ClientId == clientId || p.IsSystem)
+                .Where(p => p.CheckType == forCheck && (p.ClientId == clientId || p.IsSystem))
                 // Default first, then the admin-maintained presets, then the
                 // account's own - each alphabetical. The panel preselects the
                 // default and the rest read as a plain list.
@@ -526,6 +542,26 @@ namespace PitchGenApi.Controllers
             if (dto.Id > 0 && existing == null)
                 return NotFound(new { success = false, message = "That preset no longer exists." });
 
+            // An existing preset keeps the check it was written for. The
+            // fields mean different things to the two checks - one fills a
+            // column, the other judges it - so a save that could move a preset
+            // between them would be a save that silently rewrites what it does.
+            var forCheck = existing?.CheckType is { Length: > 0 } stored
+                ? ValidationCheckTypes.Normalize(stored)
+                : ValidationCheckTypes.Normalize(
+                    string.IsNullOrWhiteSpace(dto.CheckType)
+                        ? ValidationCheckTypes.DataEnhancement
+                        : dto.CheckType);
+
+            if (!ValidationCheckTypes.AcceptsFields(forCheck))
+            {
+                return BadRequest(new
+                {
+                    success = false,
+                    message = "That check does not take presets."
+                });
+            }
+
             var wantsSystem = dto.IsSystem || (existing?.IsSystem ?? false);
 
             if (wantsSystem && !await CallerIsAdminAsync(dto.ClientId))
@@ -547,16 +583,17 @@ namespace PitchGenApi.Controllers
             // dropdown, where two identical names say nothing about which is
             // which.
             var clash = await _context.enrichment_presets
-                .AnyAsync(p => (p.IsSystem || p.ClientId == dto.ClientId) &&
+                .AnyAsync(p => p.CheckType == forCheck &&
+                               (p.IsSystem || p.ClientId == dto.ClientId) &&
                                p.Name == name &&
                                p.Id != dto.Id);
 
             if (clash)
                 return BadRequest(new { success = false, message = $"A preset called '{name}' already exists." });
 
+            // Length is not capped: the column is NVARCHAR(MAX) and the run
+            // no longer truncates either.
             var instructions = dto.Instructions?.Trim();
-            if (instructions?.Length > MaxPresetInstructionLength)
-                instructions = instructions[..MaxPresetInstructionLength];
 
             var description = dto.Description?.Trim();
             if (description?.Length > MaxPresetDescriptionLength)
@@ -586,6 +623,7 @@ namespace PitchGenApi.Controllers
                 preset = new EnrichmentPreset
                 {
                     ClientId = wantsSystem ? null : dto.ClientId,
+                    CheckType = forCheck,
                     IsSystem = wantsSystem,
                     Name = name,
                     Description = string.IsNullOrWhiteSpace(description) ? null : description,
@@ -674,8 +712,14 @@ namespace PitchGenApi.Controllers
             // Scoped to the same owner the unique index is: one default per
             // account, and one among the system presets, which stands in for
             // an account that has not chosen its own.
+            //
+            // And one per check. The two lists are separate dropdowns, so an
+            // account picking a default integrity preset must not clear the
+            // enrichment default it chose last week.
+            var check = keeping.CheckType;
+
             var others = await _context.enrichment_presets
-                .Where(p => p.ClientId == clientId && p.IsDefault)
+                .Where(p => p.ClientId == clientId && p.CheckType == check && p.IsDefault)
                 .ToListAsync();
 
             foreach (var other in others.Where(o => !ReferenceEquals(o, keeping)))
@@ -701,6 +745,9 @@ namespace PitchGenApi.Controllers
             return new EnrichmentPresetDto
             {
                 Id = preset.Id,
+                CheckType = string.IsNullOrWhiteSpace(preset.CheckType)
+                    ? ValidationCheckTypes.DataEnhancement
+                    : preset.CheckType,
                 Name = preset.Name,
                 Description = preset.Description,
                 IsSystem = preset.IsSystem,
@@ -1282,7 +1329,7 @@ namespace PitchGenApi.Controllers
 
             var (applied, refused) = await ApplyPendingSuggestionsAsync(
                 request.ClientId, contact, checkType, pending, request.ResolvedBy, now,
-                PreservesOriginals(row));
+                KeepsOriginals(checkType, row));
 
             if (applied.Count == 0)
             {
@@ -1406,7 +1453,7 @@ namespace PitchGenApi.Controllers
 
                 var (applied, refused) = await ApplyPendingSuggestionsAsync(
                     request.ClientId, contact, checkType, pending, request.ResolvedBy, now,
-                    PreservesOriginals(row));
+                    KeepsOriginals(checkType, row));
 
                 refusedCount += refused.Count;
 
@@ -1491,7 +1538,7 @@ namespace PitchGenApi.Controllers
             {
                 object? outcome;
 
-                if (checkType == ValidationCheckTypes.DataEnhancement)
+                if (ValidationCheckTypes.AcceptsFields(checkType))
                 {
                     outcome = await ApplyEnhancementValueAsync(
                         clientId, contact, suggestion, now, resolvedBy, preserveOriginals);
@@ -1608,11 +1655,11 @@ namespace PitchGenApi.Controllers
                 if (contact == null)
                     return NotFound(new { success = false, message = "Contact not found." });
 
-                if (checkType == ValidationCheckTypes.DataEnhancement)
+                if (ValidationCheckTypes.AcceptsFields(checkType))
                 {
                     applied = await ApplyEnhancementValueAsync(
                         request.ClientId, contact, suggestion, now,
-                        request.ResolvedBy, PreservesOriginals(row));
+                        request.ResolvedBy, KeepsOriginals(checkType, row));
 
                     if (applied == null)
                     {
@@ -1695,17 +1742,22 @@ namespace PitchGenApi.Controllers
         }
 
         /// <summary>
-        /// How a suggestion is named in the message the user reads. The
-        /// enhancement check's fields can be the client's own attributes, whose
-        /// names are not compiled in anywhere, so it uses the label the run
-        /// stored beside the suggestion.
+        /// How a suggestion is named in the message the user reads.
+        ///
+        /// The label the run stored wins. Both column-driven checks set it,
+        /// and for the enhancement check it is the only name there is: its
+        /// fields can be the client's own attributes, whose names are not
+        /// compiled in anywhere. Without one, a contact column is named from
+        /// the catalogue and anything else falls back to its key.
         /// </summary>
         private static string SuggestionLabel(
             string checkType,
             ValidationSuggestionDto suggestion) =>
-            checkType == ValidationCheckTypes.DataEnhancement
-                ? suggestion.Label ?? suggestion.Field
-                : ValidationSuggestionFields.Label(suggestion.Field);
+            !string.IsNullOrWhiteSpace(suggestion.Label)
+                ? suggestion.Label!
+                : ValidationCheckTypes.AcceptsFields(checkType)
+                    ? DataEnhancementFields.SystemLabel(suggestion.Field)
+                    : ValidationSuggestionFields.Label(suggestion.Field);
 
         /// <summary>
         /// Writes one accepted enhancement value, to a contact column or to a
@@ -1730,6 +1782,20 @@ namespace PitchGenApi.Controllers
         /// </summary>
         private static bool PreservesOriginals(ContactValidation row) =>
             row.DataEnhancementPreserveOriginals != false;
+
+        /// <summary>
+        /// Whether accepting this check's correction should leave a copy of
+        /// the value it replaces in an "Original ..." column.
+        ///
+        /// Only enrichment does. The integrity check now writes the same
+        /// columns through the same code, but it corrects what the record
+        /// claims rather than filling columns the user chose, its panel offers
+        /// no such choice, and the flag on the row was written by whichever
+        /// enrichment run touched this contact last - reading it here would
+        /// let one check's setting decide another check's writes.
+        /// </summary>
+        private static bool KeepsOriginals(string checkType, ContactValidation row) =>
+            checkType == ValidationCheckTypes.DataEnhancement && PreservesOriginals(row);
 
         /// <summary>
         /// A copy that was taken just now, and what the grid should call it.

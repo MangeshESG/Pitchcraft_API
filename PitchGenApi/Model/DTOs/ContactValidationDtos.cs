@@ -49,6 +49,14 @@
     public sealed class EnrichmentPresetDto
     {
         public int Id { get; set; }
+
+        /// <summary>
+        /// The check this preset configures: data_enhancement or
+        /// data_integrity. Sent so a panel holding both lists can tell them
+        /// apart without having asked for one of them.
+        /// </summary>
+        public string CheckType { get; set; } = ValidationCheckTypes.DataEnhancement;
+
         public string Name { get; set; } = "";
 
         /// <summary>What the preset does, shown to the user beside it.</summary>
@@ -73,6 +81,14 @@
     {
         /// <summary>Omitted or 0 creates a new preset.</summary>
         public int Id { get; set; }
+
+        /// <summary>
+        /// Which check the new preset is for. Omitted means enrichment, which
+        /// is what every preset was before the integrity check had any. Read
+        /// only when creating: an existing preset keeps the check it was
+        /// written for, so a save can never move one between dropdowns.
+        /// </summary>
+        public string? CheckType { get; set; }
 
         /// <summary>
         /// The account saving the preset. A system preset is stored without
@@ -112,10 +128,15 @@
         public int? BriefId { get; set; }
 
         /// <summary>
-        /// The columns a Customisable Data Enhancement run should fill or
-        /// check: contact column keys such as <c>job_title</c>, and
-        /// <c>custom:17</c> for a custom attribute. Required for that check,
-        /// ignored by the other four.
+        /// The columns the run should work on: contact column keys such as
+        /// <c>job_title</c>, and <c>custom:17</c> for a custom attribute.
+        ///
+        /// Required by Customisable Data Enhancement, which has no subject
+        /// without them. Optional for the Data Integrity check, where they
+        /// narrow what it inspects and may correct - sending none means the
+        /// whole record. Custom attributes are dropped for that check: it
+        /// judges the standard record, not the account's own columns. The
+        /// other three checks ignore the list.
         /// </summary>
         public List<string> Fields { get; set; } = new();
 
