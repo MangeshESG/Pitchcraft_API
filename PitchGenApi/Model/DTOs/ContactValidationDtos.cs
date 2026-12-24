@@ -48,6 +48,8 @@
     /// </summary>
     public sealed class EnrichmentPresetDto
     {
+        public string? ResearchScope { get; set; }
+        public string? DestinationAttribute { get; set; }
         public int Id { get; set; }
 
         /// <summary>
@@ -79,6 +81,10 @@
 
     public sealed class SaveEnrichmentPresetDto
     {
+        public string? ResearchScope { get; set; }
+        public string? DestinationAttribute { get; set; }
+        public string PresetType { get; set; } = "enrichment";
+
         /// <summary>Omitted or 0 creates a new preset.</summary>
         public int Id { get; set; }
 

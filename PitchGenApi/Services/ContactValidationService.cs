@@ -1717,6 +1717,30 @@
             }
         }
 
+        public async Task<(object Fields, string ContactsJson)?> BuildInsightsInputAsync(
+            int clientId, int[] contactIds, string[] fields, CancellationToken cancellationToken)
+        {
+            var contacts = await _context.contacts.AsNoTracking()
+                .Where(contact => contactIds.Contains(contact.id) &&
+                    _context.data_files.Any(file => file.id == contact.DataFileId &&
+                        file.client_id == clientId))
+                .ToListAsync(cancellationToken);
+
+            if (contacts.Count != contactIds.Length)
+                return null;
+
+            var context = await LoadEnhancementContextAsync(new ContactValidationJob
+            {
+                ClientId = clientId,
+                TargetFieldsJson = JsonConvert.SerializeObject(fields)
+            }, contacts, cancellationToken);
+
+            if (context.Fields.Fields.Count() != fields.Length)
+                return null;
+
+            return (context.Fields.Fields, BuildEnhancementContactsJson(contacts, context));
+        }
+
         private async Task<EnhancementContext> LoadEnhancementContextAsync(
             ContactValidationJob job,
             List<Contact> contacts,

@@ -56,6 +56,9 @@
         /// </summary>
         public const string ProfileSummaryModel = "gpt-5.6-luna";
 
+        /// <summary>Default model for the standalone Insights search endpoint.</summary>
+        public const string DeepSeekSearchModel = WebSearchModel;
+
         /// <summary>
         /// Model used to score contacts against a targeting brief. Needs the
         /// live web to establish what a company actually does, so it defaults
@@ -96,6 +99,7 @@
                 AiModelPurposes.ContactQA => ContactQAModel,
                 AiModelPurposes.FindEmail => FindEmailModel,
                 AiModelPurposes.ProfileSummary => ProfileSummaryModel,
+                AiModelPurposes.DeepSeekSearch => DeepSeekSearchModel,
                 AiModelPurposes.ContactFit => ContactFitModel,
                 AiModelPurposes.DataIntegrity => DataIntegrityModel,
                 AiModelPurposes.LiveContact => LiveContactModel,

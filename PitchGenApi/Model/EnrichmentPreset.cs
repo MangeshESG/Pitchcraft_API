@@ -99,10 +99,34 @@ namespace PitchGenApi.Model
     /// The default on the column is what makes the ALTER safe on a table with
     /// rows in it: every preset that existed before this was an enrichment
     /// preset, which is exactly what it says.
+    ///
+    /// Insights presets share the table too, told apart by preset_type, so the
+    /// two indexes above end up covering both columns:
+    ///
+    ///   ALTER TABLE dbo.enrichment_presets
+    ///       ADD preset_type NVARCHAR(20) NOT NULL
+    ///               CONSTRAINT DF_enrichment_presets_type DEFAULT N'enrichment',
+    ///           research_scope        NVARCHAR(20)  NULL,
+    ///           destination_attribute NVARCHAR(200) NULL;
+    ///
+    ///   CREATE UNIQUE INDEX UX_enrichment_presets_client_name
+    ///       ON dbo.enrichment_presets (client_id, preset_type, check_type, name);
+    ///   CREATE UNIQUE INDEX UX_enrichment_presets_client_default
+    ///       ON dbo.enrichment_presets (client_id, preset_type, check_type) WHERE is_default = 1;
     /// </summary>
     [Table("enrichment_presets")]
     public class EnrichmentPreset
     {
+        [Column("preset_type")]
+        [MaxLength(20)]
+        public string PresetType { get; set; } = "enrichment";
+
+        [Column("research_scope")]
+        public string? ResearchScope { get; set; }
+
+        [Column("destination_attribute")]
+        public string? DestinationAttribute { get; set; }
+
         [Key]
         [Column("id")]
         public int Id { get; set; }

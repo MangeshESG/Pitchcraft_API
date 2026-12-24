@@ -1,5 +1,6 @@
 ﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Data.SqlClient;
 using Newtonsoft.Json;
 using PitchGenApi.Background;
 using PitchGenApi.Database;
@@ -27,19 +28,22 @@ namespace PitchGenApi.Controllers
         private readonly IValidationSettingsService _validationSettings;
         private readonly ValidationRunnerDiagnostics _runnerDiagnostics;
         private readonly IServiceScopeFactory _scopeFactory;
+        private readonly ILogger<ContactValidationController> _logger;
 
         public ContactValidationController(
             AppDbContext context,
             IContactValidationService validationService,
             IValidationSettingsService validationSettings,
             ValidationRunnerDiagnostics runnerDiagnostics,
-            IServiceScopeFactory scopeFactory)
+            IServiceScopeFactory scopeFactory,
+            ILogger<ContactValidationController> logger)
         {
             _context = context;
             _validationService = validationService;
             _validationSettings = validationSettings;
             _runnerDiagnostics = runnerDiagnostics;
             _scopeFactory = scopeFactory;
+            _logger = logger;
         }
 
         // =============================================================
@@ -463,8 +467,10 @@ namespace PitchGenApi.Controllers
         [HttpGet("presets")]
         public async Task<IActionResult> GetPresets(
             [FromQuery] int clientId,
-            [FromQuery] string? checkType = null)
+            [FromQuery] string? checkType = null,
+            [FromQuery] string presetType = "enrichment")
         {
+            if (presetType is not ("enrichment" or "insights")) return BadRequest("Invalid preset type.");
             if (clientId <= 0)
                 return BadRequest(new { success = false, message = "clientId must be greater than 0." });
 
@@ -489,7 +495,8 @@ namespace PitchGenApi.Controllers
             // client of their own and belong to everybody.
             var rows = await _context.enrichment_presets
                 .AsNoTracking()
-                .Where(p => p.CheckType == forCheck && (p.ClientId == clientId || p.IsSystem))
+                .Where(p => p.CheckType == forCheck && p.PresetType == presetType &&
+                            (p.ClientId == clientId || p.IsSystem))
                 // Default first, then the admin-maintained presets, then the
                 // account's own - each alphabetical. The panel preselects the
                 // default and the rest read as a plain list.
@@ -507,6 +514,16 @@ namespace PitchGenApi.Controllers
             if (dto == null || dto.ClientId <= 0)
                 return BadRequest(new { success = false, message = "A valid client is required." });
 
+            if (dto.PresetType is not ("enrichment" or "insights")) return BadRequest("Invalid preset type.");
+
+            if (dto.Name?.Trim().Length > 200)
+                return BadRequest(new { success = false, message = "Preset name cannot exceed 200 characters." });
+
+            var destination = dto.DestinationAttribute?.Trim();
+            if (dto.PresetType == "insights" &&
+                (string.IsNullOrWhiteSpace(dto.Instructions) || string.IsNullOrEmpty(destination) || destination.Length > 200))
+                return BadRequest(new { success = false, message = "Add a research question and a destination attribute of up to 200 characters." });
+
             if (string.IsNullOrWhiteSpace(dto.Name))
                 return BadRequest(new { success = false, message = "Give the preset a name." });
 
@@ -518,7 +535,7 @@ namespace PitchGenApi.Controllers
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            if (fields.Count == 0)
+            if (dto.PresetType == "enrichment" && fields.Count == 0)
                 return BadRequest(new { success = false, message = "Pick at least one column before saving a preset." });
 
             if (fields.Count > MaxPresetFields)
@@ -536,7 +553,7 @@ namespace PitchGenApi.Controllers
             // check, because editing a system preset needs the same rights as
             // creating one however the request is dressed.
             var existing = dto.Id > 0
-                ? await _context.enrichment_presets.FirstOrDefaultAsync(p => p.Id == dto.Id)
+                ? await _context.enrichment_presets.FirstOrDefaultAsync(p => p.Id == dto.Id && p.PresetType == dto.PresetType)
                 : null;
 
             if (dto.Id > 0 && existing == null)
@@ -583,7 +600,7 @@ namespace PitchGenApi.Controllers
             // dropdown, where two identical names say nothing about which is
             // which.
             var clash = await _context.enrichment_presets
-                .AnyAsync(p => p.CheckType == forCheck &&
+                .AnyAsync(p => p.CheckType == forCheck && p.PresetType == dto.PresetType &&
                                (p.IsSystem || p.ClientId == dto.ClientId) &&
                                p.Name == name &&
                                p.Id != dto.Id);
@@ -622,6 +639,7 @@ namespace PitchGenApi.Controllers
             {
                 preset = new EnrichmentPreset
                 {
+                    PresetType = dto.PresetType,
                     ClientId = wantsSystem ? null : dto.ClientId,
                     CheckType = forCheck,
                     IsSystem = wantsSystem,
@@ -637,21 +655,44 @@ namespace PitchGenApi.Controllers
                 _context.enrichment_presets.Add(preset);
             }
 
+            if (dto.PresetType == "insights")
+            {
+                preset.FieldsJson = "[]";
+                preset.ResearchScope = dto.ResearchScope == "contact" ? "contact" : "organisation";
+                preset.DestinationAttribute = destination;
+            }
+
             if (dto.IsDefault)
                 await ClearOtherPresetDefaultsAsync(preset.ClientId, preset);
 
             preset.IsDefault = dto.IsDefault;
 
-            await _context.SaveChangesAsync();
+            try
+            {
+                await _context.SaveChangesAsync();
+            }
+            catch (DbUpdateException ex) when (ex.InnerException is SqlException sql)
+            {
+                _logger.LogWarning("Preset save failed for type {PresetType}. SQL error {SqlError}, trace {TraceId}.",
+                    dto.PresetType, sql.Number, HttpContext.TraceIdentifier);
+
+                if (sql.Number is 2601 or 2627)
+                    return Conflict(new { message = "A conflicting preset already exists. If Insights and Enrich data have presets with the same name, check that the database preset indexes include preset_type.", sqlError = sql.Number });
+
+                if (sql.Number is 8152 or 2628)
+                    return BadRequest(new { message = "A preset field is too long for the database column.", sqlError = sql.Number });
+
+                return StatusCode(500, new { message = "The database rejected the preset save.", sqlError = sql.Number, traceId = HttpContext.TraceIdentifier });
+            }
 
             return Ok(new { success = true, preset = ToDto(preset) });
         }
 
         [HttpPost("presets/set-default")]
-        public async Task<IActionResult> SetDefaultPreset([FromQuery] int clientId, [FromQuery] int presetId)
+        public async Task<IActionResult> SetDefaultPreset([FromQuery] int clientId, [FromQuery] int presetId, [FromQuery] string presetType = "enrichment")
         {
             var preset = await _context.enrichment_presets
-                .FirstOrDefaultAsync(p => p.Id == presetId &&
+                .FirstOrDefaultAsync(p => p.Id == presetId && p.PresetType == presetType &&
                                           (p.ClientId == clientId || p.IsSystem));
 
             if (preset == null)
@@ -676,10 +717,10 @@ namespace PitchGenApi.Controllers
         }
 
         [HttpPost("presets/delete/{id}")]
-        public async Task<IActionResult> DeletePreset(int id, [FromQuery] int clientId)
+        public async Task<IActionResult> DeletePreset(int id, [FromQuery] int clientId, [FromQuery] string presetType = "enrichment")
         {
             var preset = await _context.enrichment_presets
-                .FirstOrDefaultAsync(p => p.Id == id && (p.ClientId == clientId || p.IsSystem));
+                .FirstOrDefaultAsync(p => p.Id == id && p.PresetType == presetType && (p.ClientId == clientId || p.IsSystem));
 
             if (preset == null)
                 return NotFound(new { success = false, message = "That preset no longer exists." });
@@ -719,7 +760,8 @@ namespace PitchGenApi.Controllers
             var check = keeping.CheckType;
 
             var others = await _context.enrichment_presets
-                .Where(p => p.ClientId == clientId && p.CheckType == check && p.IsDefault)
+                .Where(p => p.ClientId == clientId && p.CheckType == check &&
+                            p.PresetType == keeping.PresetType && p.IsDefault)
                 .ToListAsync();
 
             foreach (var other in others.Where(o => !ReferenceEquals(o, keeping)))
@@ -748,6 +790,8 @@ namespace PitchGenApi.Controllers
                 CheckType = string.IsNullOrWhiteSpace(preset.CheckType)
                     ? ValidationCheckTypes.DataEnhancement
                     : preset.CheckType,
+                ResearchScope = preset.ResearchScope,
+                DestinationAttribute = preset.DestinationAttribute,
                 Name = preset.Name,
                 Description = preset.Description,
                 IsSystem = preset.IsSystem,
