@@ -630,5 +630,19 @@
         /// again. Only contact fit asks for it.
         /// </summary>
         public string? CompanyClassification { get; set; }
+
+        /// <summary>
+        /// The per-criterion verdicts the two research checks return beside
+        /// their score, as one of <see cref="ValidationVerdicts"/>.
+        ///
+        /// Declared once for both checks, like every score field above:
+        /// Employment Match answers "same company, same title?" and Target
+        /// Audience Match answers "right company, right role?", and which pair
+        /// is stored is decided by the check that ran.
+        /// </summary>
+        public string? CompanyVerdict { get; set; }
+
+        /// <summary>The job title half of the same answer.</summary>
+        public string? RoleVerdict { get; set; }
     }
 }

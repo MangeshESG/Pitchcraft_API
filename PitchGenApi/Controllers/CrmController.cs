@@ -747,12 +747,16 @@ namespace PitchGenApi.Controllers
                 contactFitConfidence = v.ContactFitConfidence,
                 contactFitComments = v.ContactFitComments,
                 contactFitCheckedAt = v.ContactFitCheckedAt,
+                contactFitCompanyVerdict = v.ContactFitCompanyVerdict,
+                contactFitRoleVerdict = v.ContactFitRoleVerdict,
                 dataIntegrityConfidence = v.DataIntegrityConfidence,
                 dataIntegrityComments = v.DataIntegrityComments,
                 dataIntegrityCheckedAt = v.DataIntegrityCheckedAt,
                 liveContactConfidence = v.LiveContactConfidence,
                 liveContactComments = v.LiveContactComments,
                 liveContactCheckedAt = v.LiveContactCheckedAt,
+                liveContactCompanyVerdict = v.LiveContactCompanyVerdict,
+                liveContactTitleVerdict = v.LiveContactTitleVerdict,
                 emailValidityConfidence = v.EmailValidityConfidence,
                 emailValidityComments = v.EmailValidityComments,
                 emailCheckedAt = v.EmailCheckedAt,
@@ -1025,6 +1029,13 @@ namespace PitchGenApi.Controllers
             public int? liveContactConfidence { get; set; }
             public int? emailValidityConfidence { get; set; }
             public int? dataEnhancementConfidence { get; set; }
+            // The per-criterion half of the two research checks. Sent as
+            // strings, so the grid picks them up as columns of their own —
+            // which is what the grouped check header shows beneath its score.
+            public string? contactFitCompanyVerdict { get; set; }
+            public string? contactFitRoleVerdict { get; set; }
+            public string? liveContactCompanyVerdict { get; set; }
+            public string? liveContactTitleVerdict { get; set; }
             public int? insightsConfidence { get; set; }
             public string? insightsComments { get; set; }
             public DateTime? insightsCheckedAt { get; set; }
@@ -1163,6 +1174,10 @@ namespace PitchGenApi.Controllers
                 row.liveContactConfidence = validation.LiveContactConfidence;
                 row.emailValidityConfidence = validation.EmailValidityConfidence;
                 row.dataEnhancementConfidence = validation.DataEnhancementConfidence;
+                row.contactFitCompanyVerdict = validation.ContactFitCompanyVerdict;
+                row.contactFitRoleVerdict = validation.ContactFitRoleVerdict;
+                row.liveContactCompanyVerdict = validation.LiveContactCompanyVerdict;
+                row.liveContactTitleVerdict = validation.LiveContactTitleVerdict;
                 row.insightsConfidence = validation.InsightsConfidence;
                 row.insightsComments = validation.InsightsComments;
                 row.insightsCheckedAt = validation.InsightsCheckedAt;
@@ -5851,6 +5866,10 @@ namespace PitchGenApi.Controllers
                         liveContactConfidence = validation?.LiveContactConfidence,
                         emailValidityConfidence = validation?.EmailValidityConfidence,
                         dataEnhancementConfidence = validation?.DataEnhancementConfidence,
+                        contactFitCompanyVerdict = validation?.ContactFitCompanyVerdict,
+                        contactFitRoleVerdict = validation?.ContactFitRoleVerdict,
+                        liveContactCompanyVerdict = validation?.LiveContactCompanyVerdict,
+                        liveContactTitleVerdict = validation?.LiveContactTitleVerdict,
                         insightsConfidence = validation?.InsightsConfidence,
                         insightsComments = validation?.InsightsComments,
                         insightsCheckedAt = validation?.InsightsCheckedAt,

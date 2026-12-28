@@ -2521,6 +2521,26 @@
                         "DataEnhancementComments"),
                     CompanyClassification = ReadString(element,
                         "Company classification", "company_classification", "CompanyClassification"),
+                    // Both research prompts have always returned these, under
+                    // their own names: Employment Match calls them "Company
+                    // Match" and "Job Title Match", Target Audience Match
+                    // calls them "Company Fit" and "Role Fit". Each prompt
+                    // spends a long section defining them — five legal
+                    // combinations in one, six in the other — and the answers
+                    // were being read, repeated into the first comment line,
+                    // and then dropped on the floor. These are those fields,
+                    // not new ones, which is why no prompt had to change and
+                    // why the names a prompt already uses are tried first.
+                    CompanyVerdict = ValidationVerdicts.Normalize(ReadString(element,
+                        "Company Match", "company_match",
+                        "Company Fit", "company_fit",
+                        "Company verdict", "company_verdict", "CompanyVerdict")),
+                    RoleVerdict = ValidationVerdicts.Normalize(ReadString(element,
+                        "Job Title Match", "job_title_match", "JobTitleMatch",
+                        "Role Fit", "role_fit", "RoleFit",
+                        "Role verdict", "role_verdict", "RoleVerdict",
+                        "Job title verdict", "job_title_verdict", "JobTitleVerdict",
+                        "Title verdict", "title_verdict")),
                     Suggestions = ReadSuggestions(element, checkType, enhancementFields),
                     Sources = ReadSources(element)
                 };
@@ -2816,6 +2836,12 @@
                         row.ContactFitComments = result.ContactFitComments;
                         row.ContactFitBriefId = job.BriefId;
                         row.ContactFitCheckedAt = now;
+                        // Written even when null: this run is the current
+                        // answer, and a verdict left over from an older run
+                        // against a different brief would be read as this
+                        // one's.
+                        row.ContactFitCompanyVerdict = result.CompanyVerdict;
+                        row.ContactFitRoleVerdict = result.RoleVerdict;
                         break;
 
                     case ValidationCheckTypes.DataIntegrity:
@@ -2830,6 +2856,8 @@
                         row.LiveContactConfidence = result.LiveContactValidityConfidence;
                         row.LiveContactComments = result.LiveContactValidityComments;
                         row.LiveContactCheckedAt = now;
+                        row.LiveContactCompanyVerdict = result.CompanyVerdict;
+                        row.LiveContactTitleVerdict = result.RoleVerdict;
                         break;
 
                     case ValidationCheckTypes.DataEnhancement:

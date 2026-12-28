@@ -60,6 +60,25 @@ namespace PitchGenApi.Model
         [Column("contact_fit_suggestions")]
         public string? ContactFitSuggestionsJson { get; set; }
 
+        /// <summary>
+        /// Whether this company belongs in the audience the brief describes,
+        /// as one of <see cref="ValidationVerdicts"/>.
+        ///
+        /// A column of its own rather than something to read back out of the
+        /// comments, for the reason the suggestions column gives: parsing a
+        /// verdict out of an English sentence is how a reworded prompt
+        /// silently flips an answer. The score still carries how sure the
+        /// model is; this carries which half of the question it answered.
+        /// </summary>
+        [Column("contact_fit_company_verdict")]
+        [MaxLength(20)]
+        public string? ContactFitCompanyVerdict { get; set; }
+
+        /// <summary>Whether this job title belongs in the audience the brief describes.</summary>
+        [Column("contact_fit_role_verdict")]
+        [MaxLength(20)]
+        public string? ContactFitRoleVerdict { get; set; }
+
         // ---------------- Data integrity ----------------
 
         [Column("data_integrity_confidence")]
@@ -105,6 +124,25 @@ namespace PitchGenApi.Model
 
         [Column("live_contact_suggestions")]
         public string? LiveContactSuggestionsJson { get; set; }
+
+        /// <summary>
+        /// Whether the person is still at that company, as one of
+        /// <see cref="ValidationVerdicts"/>.
+        ///
+        /// Kept apart from the title verdict because the two come apart in the
+        /// most common case there is: a promotion leaves the company right and
+        /// the title wrong, and one combined answer would have to call that
+        /// either a pass or a fail when the useful thing to say is which half
+        /// moved.
+        /// </summary>
+        [Column("live_contact_company_verdict")]
+        [MaxLength(20)]
+        public string? LiveContactCompanyVerdict { get; set; }
+
+        /// <summary>Whether the person still holds that job title there.</summary>
+        [Column("live_contact_title_verdict")]
+        [MaxLength(20)]
+        public string? LiveContactTitleVerdict { get; set; }
 
         // ---------------- Email discovery and verification ----------------
 
