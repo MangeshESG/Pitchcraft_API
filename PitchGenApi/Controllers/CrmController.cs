@@ -6079,7 +6079,28 @@ namespace PitchGenApi.Controllers
         [HttpPost("bulk-update-field")]
         public async Task<IActionResult> BulkUpdateField([FromBody] BulkUpdateFieldDto dto)
         {
+            if (!dto.IsCustom && string.Equals(dto.FieldName, "email", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!int.TryParse(User.FindFirst("UserId")?.Value, out var accountId) || accountId <= 0)
+                    return Unauthorized();
+
+                if (dto.ClientId <= 0 || dto.ContactIds is not { Count: > 0 })
+                    return BadRequest(new { message = "Select contacts before updating Email." });
+
+                if (dto.ClientId != accountId && !await _context.ClientDetails.AsNoTracking()
+                    .AnyAsync(client => client.Id == accountId && client.IsAdmin))
+                    return Forbid();
+
+                var email = dto.Value?.Trim();
+                if (!string.IsNullOrEmpty(email) &&
+                    (email.Length > 320 || !System.Net.Mail.MailAddress.TryCreate(email, out var address) ||
+                     !string.Equals(address.Address, email, StringComparison.OrdinalIgnoreCase)))
+                    return BadRequest(new { message = "Enter a valid email address or choose Clear value." });
+            }
+
             var result = await _contactRepository.BulkUpdateFieldAsync(dto);
+            if (!result)
+                return BadRequest(new { success = false, message = "Some selected contacts could not be updated." });
 
             return Ok(new
             {
