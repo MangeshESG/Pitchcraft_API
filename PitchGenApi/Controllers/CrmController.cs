@@ -1230,12 +1230,6 @@ namespace PitchGenApi.Controllers
                 group => group.client_id == dto.ClientId && group.id == dto.GroupId.Value))
                 return BadRequest(new { message = "Selected group is unavailable." });
 
-            var fieldCount = await _context.crm_custom_fields
-                .CountAsync(x => x.client_id == dto.ClientId);
-
-            if (fieldCount >= 30)
-                return BadRequest("Maximum 30 custom fields allowed.");
-
             var lastOrder = await _context.crm_custom_fields
                 .Where(existing => existing.client_id == dto.ClientId &&
                     (systemGroupKey != null ? existing.assigned_system_group_key == systemGroupKey :

@@ -56,8 +56,11 @@
         /// </summary>
         public const string ProfileSummaryModel = "gpt-5.6-luna";
 
-        /// <summary>Default model for the standalone Insights search endpoint.</summary>
-        public const string DeepSeekSearchModel = WebSearchModel;
+        /// <summary>
+        /// Default model for the first Insights search. DeepSeek, because its
+        /// hosted search carries no per-search fee, only the tokens used.
+        /// </summary>
+        public const string DeepSeekSearchModel = "deepseek-v4-flash";
 
         /// <summary>
         /// Model used to score contacts against a targeting brief. Needs the

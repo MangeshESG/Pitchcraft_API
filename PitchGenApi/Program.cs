@@ -319,6 +319,9 @@ builder.Services.AddHttpClient<IContactValidationService, ContactValidationServi
 // be empty for every request but the one that started the run.
 builder.Services.AddSingleton<ValidationRunRegistry>();
 
+// One batch of an Insights run; each batch resolves its own.
+builder.Services.AddScoped<InsightsResearchService>();
+
 builder.Services.Configure<DeepSeekSettings>(
     builder.Configuration.GetSection("DeepSeekSettings"));
 

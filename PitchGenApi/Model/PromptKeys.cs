@@ -69,10 +69,10 @@ namespace PitchGenApi.Model
                 "Checks against current public evidence whether the person is still at that company in that role. This is the most search-heavy check, so the instruction to reuse evidence across contacts at the same employer is doing real work. Keep the JSON output block intact."),
             DeepSeekSearch => (
                 "DeepSeek Search (Insights)",
-                "Builds targeted web search queries from contact details, selected fields and user instructions. It returns search evidence for the Insight prompt; it does not decide or generate enrichment values."),
+                "First step of an Insights run: searches the web for one topic using everything held on the contact. {target_fields} is the custom attribute the answer is saved into and {user_instructions} is the research question. It returns findings for the Insight prompt."),
             Insight => (
-                "Insight (Qwen enrichment)",
-                "Uses contact details and DeepSeek search evidence to return evidence-backed enrichment suggestions in the Data Enhancement output format."),
+                "Insight (Qwen check and answer)",
+                "Second step of an Insights run: re-checks the DeepSeek findings with its own web search and writes the organised answer that is saved into the chosen custom attribute. Keep the JSON output block intact."),
             _ => (key, "")
         };
 

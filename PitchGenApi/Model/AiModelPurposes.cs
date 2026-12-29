@@ -100,7 +100,7 @@
                     "Writes the professional summary from the LinkedIn profile the browser extension captured."),
                 DeepSeekSearch => (
                     "DeepSeek Search",
-                    "Selects the model used by the standalone Insights search API. This is not connected to enrichment yet."),
+                    "Runs the first web search of an Insights run. Qwen then checks the findings and writes the answer."),
                 ContactFit => (
                     "Target Audience Match (Audience Assurance)",
                     "Scores selected contacts against a saved targeting brief. Needs web search, so pick a model that can reach the live web."),

@@ -894,6 +894,14 @@ namespace PitchGenApi.Controllers
                 .AsNoTracking()
                 .Where(v => v.ClientId == job.ClientId && done.Contains(v.ContactId));
 
+            // An Insights run is read by whether it found an answer, and a score
+            // above zero is what says so.
+            if (job.CheckType == ValidationCheckTypes.Insights)
+            {
+                var found = await rows.CountAsync(v => v.InsightsConfidence > 0);
+                return (0, 0, Math.Max(0, await done.CountAsync() - found), found, 0);
+            }
+
             // Both the score and the proposals live in a different column per
             // check, and which one is known only at run time — so the columns
             // are chosen here rather than in the query.

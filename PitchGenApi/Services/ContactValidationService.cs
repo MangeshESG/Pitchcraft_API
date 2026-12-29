@@ -547,6 +547,131 @@
             return ToDto(job);
         }
 
+        /// <summary>
+        /// Prepares an Insights run: one topic researched for many contacts,
+        /// saved into one custom attribute. It is a job like the checks, so it
+        /// gets the same batching, progress, stop and refund.
+        ///
+        /// The job is inserted already claimed by this process, and the caller
+        /// starts it. Left as "queued" it could be picked up by another server
+        /// on the same database that runs a build without Insights, which
+        /// would fail it. If this process dies the reaper requeues it as usual.
+        /// </summary>
+        public async Task<InsightsQueued> QueueInsightsAsync(
+            InsightsRunRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            var contactIds = request.ContactIds.Where(id => id > 0).Distinct().ToList();
+
+            if (contactIds.Count == 0)
+                throw new InvalidOperationException("Select at least one contact.");
+
+            if (string.IsNullOrWhiteSpace(request.UserInstructions))
+                throw new InvalidOperationException("Add a research question.");
+
+            if (!DataEnhancementFields.TryParseCustomKey(request.AnswerAttribute, out var fieldId))
+                throw new InvalidOperationException("Choose the custom attribute to save the answer in.");
+
+            var field = await _context.crm_custom_fields.AsNoTracking().FirstOrDefaultAsync(
+                f => f.id == fieldId && f.client_id == request.ClientId, cancellationToken)
+                ?? throw new InvalidOperationException("That answer attribute is not available in this account.");
+
+            if (!InsightsResearchService.HoldsText(field.field_type))
+                throw new InvalidOperationException(
+                    $"'{field.field_name}' cannot hold a written answer. Choose a Text or Long Text attribute.");
+
+            foreach (var key in new[] { PromptKeys.DeepSeekSearch, PromptKeys.Insight })
+            {
+                if (string.IsNullOrWhiteSpace(await _promptSettings.GetPromptAsync(key)))
+                    throw new InvalidOperationException($"Save the {key} prompt in Admin > Prompts first.");
+            }
+
+            var ownedIds = await OwnedContactIdsAsync(request.ClientId, contactIds);
+
+            if (ownedIds.Count == 0)
+                throw new InvalidOperationException("None of the selected contacts belong to this client.");
+
+            // Contacts that already have an answer are left out here, before
+            // anything is charged or sent to a model.
+            var toResearch = ownedIds;
+
+            if (!request.UpdateExisting)
+            {
+                var answered = (await _context.contact_custom_field_values.AsNoTracking()
+                        .Where(v => v.client_id == request.ClientId && v.field_id == fieldId &&
+                                    v.value != null && v.value.Trim() != "" &&
+                                    ownedIds.Contains(v.contact_id))
+                        .Select(v => v.contact_id)
+                        .ToListAsync(cancellationToken))
+                    .ToHashSet();
+
+                toResearch = ownedIds.Where(id => !answered.Contains(id)).ToList();
+            }
+
+            var skipped = ownedIds.Count - toResearch.Count;
+
+            if (toResearch.Count == 0)
+                return new InsightsQueued(null, skipped);
+
+            var credits = CreditsFor(toResearch.Count);
+
+            if (!await _contactRepository.CreditDeduction(request.ClientId, credits))
+                throw new InvalidOperationException(
+                    $"This run needs {credits} credit{(credits == 1 ? "" : "s")} " +
+                    $"for {toResearch.Count} contact{(toResearch.Count == 1 ? "" : "s")}, " +
+                    "and the balance will not cover it.");
+
+            var now = DateTime.UtcNow;
+            var modelName = await _aiModelSettings.GetModelAsync(AiModelPurposes.DeepSeekSearch);
+
+            var job = new ContactValidationJob
+            {
+                ClientId = request.ClientId,
+                CheckType = ValidationCheckTypes.Insights,
+                TargetFieldsJson = JsonConvert.SerializeObject(new[] { DataEnhancementFields.CustomKey(fieldId) }),
+                Instructions = request.UserInstructions.Trim(),
+                StagesJson = request.UpdateExisting ? InsightsUpdateExisting : null,
+                ModelName = modelName,
+                Provider = ProviderFor(ValidationCheckTypes.Insights, modelName),
+                Status = ValidationJobStatuses.Running,
+                StartedAt = now,
+                HeartbeatAt = now,
+                Owner = Truncate($"insights:{Environment.MachineName}", 100),
+                Attempts = 1,
+                ContactCount = toResearch.Count,
+                CreditsCharged = credits,
+                CreatedAt = now
+            };
+
+            _context.contact_validation_jobs.Add(job);
+            await _context.SaveChangesAsync(CancellationToken.None);
+
+            _context.contact_validation_job_items.AddRange(
+                toResearch.Select(id => new ContactValidationJobItem
+                {
+                    JobId = job.Id,
+                    ContactId = id,
+                    Status = ValidationItemStatuses.Pending
+                }));
+
+            await _context.SaveChangesAsync(CancellationToken.None);
+
+            return new InsightsQueued(ToDto(job), skipped);
+        }
+
+        /// <summary>
+        /// In an Insights job's stages_json: replace answers that already
+        /// exist. That column is otherwise only read for email runs.
+        /// </summary>
+        private const string InsightsUpdateExisting = "[\"update_existing\"]";
+
+        /// <summary>
+        /// Most contacts in one Insights batch, whatever the configured batch
+        /// size. Each one is open-ended research with a long written answer,
+        /// so a batch of fifty would time out or have its reply cut off.
+        /// </summary>
+        private const int MaxInsightsBatchSize = 10;
+
         /// <summary>One credit per ten contacts, rounded up — ten or fewer still costs one.</summary>
         private static int CreditsFor(int contactCount) =>
             (int)Math.Ceiling(contactCount / (double)ContactsPerCredit);
@@ -767,6 +892,10 @@
                 if (job.CheckType == ValidationCheckTypes.EmailVerification)
                 {
                     await RunEmailVerificationAsync(job, items, contacts, cancellationToken);
+                }
+                else if (job.CheckType == ValidationCheckTypes.Insights)
+                {
+                    await RunInsightsAsync(job, items, contacts, cancellationToken);
                 }
                 else
                 {
@@ -1086,6 +1215,31 @@
                         enhancement)))
                 .ToList();
 
+            await RunBatchesAsync(
+                job,
+                items,
+                work,
+                (unit, token) => RunOneBatchAsync(
+                    job, unit.Batch, unit.Prompt, requiresSearchEvidence, enhancement, token),
+                outcome => ApplyBatchOutcomeAsync(
+                    job, outcome, itemsByContact, intelligence, enhancement, cancellationToken),
+                cancellationToken);
+        }
+
+        /// <summary>
+        /// Runs a job's batches in parallel and applies their results one at a
+        /// time. <paramref name="run"/> executes off the job's thread and must
+        /// not touch its context; <paramref name="apply"/> executes on it.
+        /// Shared by the model checks and Insights.
+        /// </summary>
+        private async Task RunBatchesAsync<TUnit, TOutcome>(
+            ContactValidationJob job,
+            List<ContactValidationJobItem> items,
+            IReadOnlyList<TUnit> work,
+            Func<TUnit, CancellationToken, Task<TOutcome>> run,
+            Func<TOutcome, Task> apply,
+            CancellationToken cancellationToken)
+        {
             if (work.Count == 0)
                 return;
 
@@ -1095,7 +1249,7 @@
             // the job row and the item rows it is tracking. So the batches do
             // the provider work in parallel and hand back plain objects, and
             // the loop below is the only thing in the run that touches EF.
-            var channel = Channel.CreateUnbounded<BatchOutcome>(
+            var channel = Channel.CreateUnbounded<TOutcome>(
                 new UnboundedChannelOptions { SingleReader = true });
 
             var producer = Task.Run(async () =>
@@ -1119,9 +1273,7 @@
 
                             try
                             {
-                                var outcome = await RunOneBatchAsync(
-                                    job, unit.Batch, unit.Prompt, requiresSearchEvidence,
-                                    enhancement, token);
+                                var outcome = await run(unit, token);
 
                                 // Never the batch's own token: a result that has
                                 // already been paid for must reach the consumer
@@ -1176,8 +1328,7 @@
                     // finishing together become one save instead of several.
                     while (reader.TryRead(out var outcome))
                     {
-                        await ApplyBatchOutcomeAsync(
-                            job, outcome, itemsByContact, intelligence, enhancement, cancellationToken);
+                        await apply(outcome);
                     }
 
                     // Saved as results arrive, so a long run shows progress as
@@ -1717,28 +1868,167 @@
             }
         }
 
-        public async Task<(object Fields, string ContactsJson)?> BuildInsightsInputAsync(
-            int clientId, int[] contactIds, string[] fields, CancellationToken cancellationToken)
+        private async Task RunInsightsAsync(
+            ContactValidationJob job,
+            List<ContactValidationJobItem> items,
+            List<Contact> contacts,
+            CancellationToken cancellationToken)
         {
-            var contacts = await _context.contacts.AsNoTracking()
-                .Where(contact => contactIds.Contains(contact.id) &&
-                    _context.data_files.Any(file => file.id == contact.DataFileId &&
-                        file.client_id == clientId))
+            var customFieldIds = await _context.crm_custom_fields.AsNoTracking()
+                .Where(field => field.client_id == job.ClientId)
+                .OrderBy(field => field.sort_order)
+                .Select(field => field.id)
                 .ToListAsync(cancellationToken);
 
-            if (contacts.Count != contactIds.Length)
-                return null;
-
+            // Every column the client has, rather than a selection: the more
+            // the model knows about who this is, the less it has to guess
+            // which company or person a search result is about.
             var context = await LoadEnhancementContextAsync(new ContactValidationJob
             {
-                ClientId = clientId,
-                TargetFieldsJson = JsonConvert.SerializeObject(fields)
+                ClientId = job.ClientId,
+                TargetFieldsJson = JsonConvert.SerializeObject(
+                    DataEnhancementFields.SystemFields.Select(field => field.Key)
+                        .Concat(customFieldIds.Select(DataEnhancementFields.CustomKey)))
             }, contacts, cancellationToken);
 
-            if (context.Fields.Fields.Count() != fields.Length)
-                return null;
+            var answerKey = ReadTargetFields(job.TargetFieldsJson).FirstOrDefault() ?? "";
+            var answerField = context.Fields.Get(answerKey);
 
-            return (context.Fields.Fields, BuildEnhancementContactsJson(contacts, context));
+            if (answerField is null)
+            {
+                items.ForEach(item =>
+                {
+                    item.Status = ValidationItemStatuses.Failed;
+                    item.Error = "The answer attribute was deleted before the run started.";
+                });
+                return;
+            }
+
+            var updateExisting = job.StagesJson == InsightsUpdateExisting;
+            var itemsByContact = items.ToDictionary(item => item.ContactId);
+            var batchSize = Math.Min(MaxInsightsBatchSize, await GetBatchSizeAsync(cancellationToken));
+
+            // A run picked up again after a restart carries on with what is
+            // left: the finished contacts are saved and paid for.
+            // Ordered by company so colleagues share a batch, and with it the
+            // research into their employer.
+            var work = contacts
+                .Where(contact => itemsByContact[contact.id].Status != ValidationItemStatuses.Completed)
+                .OrderBy(contact => contact.company_name, StringComparer.OrdinalIgnoreCase)
+                .Chunk(batchSize)
+                .Select(batch => (
+                    Batch: batch,
+                    ContactsJson: BuildInsightsContactsJson(batch, context, answerKey)))
+                .ToList();
+
+            await RunBatchesAsync(
+                job,
+                items,
+                work,
+                async (unit, token) =>
+                {
+                    InsightsResearchService.BatchResult result;
+
+                    try
+                    {
+                        using var scope = _scopeFactory.CreateScope();
+                        var research = scope.ServiceProvider.GetRequiredService<InsightsResearchService>();
+
+                        result = await research.ResearchAsync(
+                            answerField,
+                            unit.ContactsJson,
+                            unit.Batch.Select(contact => contact.id).ToHashSet(),
+                            job.Instructions,
+                            token);
+                    }
+                    catch (Exception ex) when (!token.IsCancellationRequested)
+                    {
+                        // One batch's bad luck must not end the whole run.
+                        result = new InsightsResearchService.BatchResult { Error = ex.Message };
+                    }
+
+                    return (unit.Batch, Result: result);
+                },
+                async outcome =>
+                {
+                    var (batch, result) = outcome;
+
+                    // Counted even for a failed batch: it was billed.
+                    job.InputTokens += result.InputTokens;
+                    job.CachedTokens += result.CachedTokens;
+                    job.OutputTokens += result.OutputTokens;
+                    job.TotalTokens += result.InputTokens + result.OutputTokens;
+                    job.WebSearchCalls += result.WebSearchCalls;
+                    job.CalculatedCost += result.Cost;
+
+                    if (result.Error != null)
+                    {
+                        _logger.LogWarning("Insights job {JobId}: a batch of {Count} contact(s) failed ({Reason}).",
+                            job.Id, batch.Length, Truncate(result.Error, 300));
+                        MarkBatchFailed(batch, itemsByContact, result.Error);
+                        return;
+                    }
+
+                    foreach (var contact in batch)
+                    {
+                        var item = itemsByContact[contact.id];
+                        var answered = result.Answers.ContainsKey(contact.id);
+
+                        item.Status = answered ? ValidationItemStatuses.Completed : ValidationItemStatuses.Failed;
+                        item.Error = answered ? null : "The AI left this contact out of its reply.";
+                    }
+
+                    // Not the run's token: this research is already paid for,
+                    // so a stop arriving now must not throw it away.
+                    await InsightsResearchService.SaveAnswersAsync(
+                        _context, job.ClientId, answerField, result.Answers, updateExisting);
+                },
+                cancellationToken);
+        }
+
+        /// <summary>
+        /// The contacts as an Insights run sees them: who each one is, what the
+        /// answer attribute holds now ("current"), and every other filled-in
+        /// column by its on-screen name ("record"). Empty columns are left out
+        /// of the record, since they tell the model nothing.
+        /// </summary>
+        private static string BuildInsightsContactsJson(
+            IEnumerable<Contact> contacts,
+            EnhancementContext context,
+            string answerKey)
+        {
+            var rows = contacts.Select(contact =>
+            {
+                var row = ContactContextRow(contact);
+                var record = new Dictionary<string, string>();
+
+                void Add(string label, string? value)
+                {
+                    if (!string.IsNullOrWhiteSpace(value))
+                        record[label] = value.Trim();
+                }
+
+                foreach (var field in context.Fields.Fields)
+                {
+                    if (field.Key != answerKey)
+                        Add(field.Label, context.Current(contact, field.Key));
+                }
+
+                Add("LinkedIn information", contact.linkedIninformation);
+                Add("Earlier web research", contact.web_search_data);
+
+                var current = context.Current(contact, answerKey)?.Trim();
+
+                row["current"] = new Dictionary<string, string?>
+                {
+                    [answerKey] = string.IsNullOrWhiteSpace(current) ? null : current
+                };
+                row["record"] = record;
+
+                return row;
+            });
+
+            return JsonConvert.SerializeObject(rows, Formatting.None);
         }
 
         private async Task<EnhancementContext> LoadEnhancementContextAsync(

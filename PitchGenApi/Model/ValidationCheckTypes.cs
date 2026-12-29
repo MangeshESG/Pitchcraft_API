@@ -40,6 +40,12 @@
         /// </summary>
         public const string DataEnhancement = "data_enhancement";
 
+        /// <summary>
+        /// The job type of an Insights run. Deliberately not in <see cref="All"/>:
+        /// it is started from its own panel and endpoint, not offered as a check.
+        /// </summary>
+        public const string Insights = "insights";
+
         public static readonly IReadOnlyList<string> All = new[]
         {
             ContactFit,
