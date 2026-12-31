@@ -3185,81 +3185,82 @@ namespace PitchGenApi.Controllers
 
             var (windowFrom, windowTo) = GetWindow(dateRange);
             var rangeKey = (dateRange ?? "1d").Trim().ToLowerInvariant();
-            var chartData = new List<object>();
-
-            if (rangeKey == "all")
+            var hourly = rangeKey is "1d" or "yesterday" or "24h";
+            var today = now.Date;
+            var firstBucket = rangeKey switch
             {
-                var groups = new Dictionary<string, (DateTime sortDate, int gen, int sent)>();
+                "yesterday" => today.AddDays(-1),
+                "24h" => today.AddHours(now.Hour - 23),
+                "7d" => today.AddDays(-6),
+                "30d" => today.AddDays(-29),
+                _ => today
+            };
+            var bucketCount = hourly ? 24 : rangeKey == "7d" ? 7 : 30;
+            DateTime? chartFrom = rangeKey == "all" ? null : firstBucket;
+            DateTime? chartTo = rangeKey == "all" ? null
+                : hourly ? firstBucket.AddHours(bucketCount) : firstBucket.AddDays(bucketCount);
 
-                foreach (var contact in contacts)
-                {
-                    if (contact.updated_at.HasValue)
-                    {
-                        var date = new DateTime(contact.updated_at.Value.Year, contact.updated_at.Value.Month, 1);
-                        var label = date.ToString("MMM yy");
-                        groups.TryGetValue(label, out var current);
-                        groups[label] = (date, current.gen + 1, current.sent);
-                    }
+            async Task<List<DateTime>> ReadDatesAsync(IQueryable<DateTime?> query, bool utc = false)
+            {
+                var from = utc ? chartFrom?.ToUniversalTime() : chartFrom;
+                var to = utc ? chartTo?.ToUniversalTime() : chartTo;
+                var dates = await query
+                    .Where(date => date.HasValue && (!from.HasValue || date >= from) && (!to.HasValue || date < to))
+                    .Select(date => date!.Value)
+                    .ToListAsync();
+                return utc ? dates.Select(date => DateTime.SpecifyKind(date, DateTimeKind.Utc).ToLocalTime()).ToList() : dates;
+            }
 
-                    if (contact.email_sent_at.HasValue)
-                    {
-                        var date = new DateTime(contact.email_sent_at.Value.Year, contact.email_sent_at.Value.Month, 1);
-                        var label = date.ToString("MMM yy");
-                        groups.TryGetValue(label, out var current);
-                        groups[label] = (date, current.gen, current.sent + 1);
-                    }
-                }
+            var bounceDates = await ReadDatesAsync(_context.EmailLogs.AsNoTracking()
+                .Where(log => log.ClientId == clientId && log.IsBounced && log.process_name != "ThreadReply")
+                .Select(log => log.BounceDate ?? log.SentAt));
+            var replyDates = await ReadDatesAsync(_context.EmailReplies.AsNoTracking()
+                .Where(reply => reply.ClientId == clientId && reply.IsAutoReply)
+                .Select(reply => reply.Date));
+            var unsubscribeDates = await ReadDatesAsync(_context.UnsubscribedContacts.AsNoTracking()
+                .Where(item => item.ClientId == clientId)
+                .Select(item => (DateTime?)item.CreatedAt));
+            var enquiryDates = await ReadDatesAsync(_context.Notifications.AsNoTracking()
+                .Where(item => item.ClientId == clientId &&
+                    (item.Source == "WebsiteContact" || item.Source == "WebsiteContactRepeat"))
+                .Select(item => (DateTime?)item.CreatedAt), utc: true);
 
-                chartData = groups
-                    .OrderBy(group => group.Value.sortDate)
-                    .Select(group => new { label = group.Key, gen = group.Value.gen, sent = group.Value.sent })
-                    .Cast<object>()
-                    .ToList();
-            }
-            else if (rangeKey == "1d" || rangeKey == "yesterday")
+            DateTime Bucket(DateTime date) => rangeKey == "all"
+                ? new DateTime(date.Year, date.Month, 1)
+                : hourly ? date.Date.AddHours(date.Hour) : date.Date;
+
+            Dictionary<DateTime, int> CountByBucket(IEnumerable<DateTime> dates) =>
+                dates.GroupBy(Bucket).ToDictionary(group => group.Key, group => group.Count());
+
+            var generated = CountByBucket(contacts.Where(c => c.updated_at.HasValue).Select(c => c.updated_at!.Value));
+            var sent = CountByBucket(contacts.Where(c => c.email_sent_at.HasValue).Select(c => c.email_sent_at!.Value));
+            var autoReplies = CountByBucket(replyDates);
+            var unsubscribes = CountByBucket(unsubscribeDates);
+            var bounceBacks = CountByBucket(bounceDates);
+            var websiteEnquiries = CountByBucket(enquiryDates);
+            var buckets = rangeKey == "all"
+                ? new[] { generated, sent, autoReplies, unsubscribes, bounceBacks, websiteEnquiries }
+                    .SelectMany(series => series.Keys).Distinct().OrderBy(date => date)
+                : Enumerable.Range(0, bucketCount)
+                    .Select(index => hourly ? firstBucket.AddHours(index) : firstBucket.AddDays(index));
+
+            var labelFormat = rangeKey switch
             {
-                var day = rangeKey == "yesterday" ? now.Date.AddDays(-1) : now.Date;
-                for (var hour = 0; hour < 24; hour++)
-                {
-                    var start = day.AddHours(hour);
-                    var end = start.AddHours(1).AddTicks(-1);
-                    chartData.Add(new
-                    {
-                        label = $"{hour:00}:00",
-                        gen = contacts.Count(c => InWindow(c.updated_at, start, end)),
-                        sent = contacts.Count(c => InWindow(c.email_sent_at, start, end))
-                    });
-                }
-            }
-            else if (rangeKey == "24h")
+                "all" => "MMM yy",
+                "24h" => "d MMM HH:mm",
+                "1d" or "yesterday" => "HH:mm",
+                _ => "MMM d"
+            };
+            var chartData = buckets.Select(date => new
             {
-                for (var i = 23; i >= 0; i--)
-                {
-                    var start = new DateTime(now.Year, now.Month, now.Day, now.Hour, 0, 0).AddHours(-i);
-                    var end = start.AddHours(1).AddTicks(-1);
-                    chartData.Add(new
-                    {
-                        label = start.ToString("d MMM HH:mm"),
-                        gen = contacts.Count(c => InWindow(c.updated_at, start, end)),
-                        sent = contacts.Count(c => InWindow(c.email_sent_at, start, end))
-                    });
-                }
-            }
-            else
-            {
-                var days = rangeKey == "7d" ? 7 : 30;
-                for (var i = days - 1; i >= 0; i--)
-                {
-                    var day = now.Date.AddDays(-i);
-                    var end = day.AddDays(1).AddTicks(-1);
-                    chartData.Add(new
-                    {
-                        label = day.ToString("MMM d"),
-                        gen = contacts.Count(c => InWindow(c.updated_at, day, end)),
-                        sent = contacts.Count(c => InWindow(c.email_sent_at, day, end))
-                    });
-                }
-            }
+                label = date.ToString(labelFormat),
+                gen = generated.GetValueOrDefault(date),
+                sent = sent.GetValueOrDefault(date),
+                autoReplies = autoReplies.GetValueOrDefault(date),
+                unsubscribes = unsubscribes.GetValueOrDefault(date),
+                bounceBacks = bounceBacks.GetValueOrDefault(date),
+                websiteEnquiries = websiteEnquiries.GetValueOrDefault(date)
+            }).ToList();
 
             var emailsGenerated = contacts.Count(c => InWindow(c.updated_at, windowFrom, windowTo));
             var emailsSent = contacts.Count(c => InWindow(c.email_sent_at, windowFrom, windowTo));
@@ -6092,7 +6093,28 @@ namespace PitchGenApi.Controllers
         [HttpPost("bulk-update-field")]
         public async Task<IActionResult> BulkUpdateField([FromBody] BulkUpdateFieldDto dto)
         {
+            if (!dto.IsCustom && string.Equals(dto.FieldName, "email", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!int.TryParse(User.FindFirst("UserId")?.Value, out var accountId) || accountId <= 0)
+                    return Unauthorized();
+
+                if (dto.ClientId <= 0 || dto.ContactIds is not { Count: > 0 })
+                    return BadRequest(new { message = "Select contacts before updating Email." });
+
+                if (dto.ClientId != accountId && !await _context.ClientDetails.AsNoTracking()
+                    .AnyAsync(client => client.Id == accountId && client.IsAdmin))
+                    return Forbid();
+
+                var email = dto.Value?.Trim();
+                if (!string.IsNullOrEmpty(email) &&
+                    (email.Length > 320 || !System.Net.Mail.MailAddress.TryCreate(email, out var address) ||
+                     !string.Equals(address.Address, email, StringComparison.OrdinalIgnoreCase)))
+                    return BadRequest(new { message = "Enter a valid email address or choose Clear value." });
+            }
+
             var result = await _contactRepository.BulkUpdateFieldAsync(dto);
+            if (!result)
+                return BadRequest(new { success = false, message = "Some selected contacts could not be updated." });
 
             return Ok(new
             {

@@ -737,7 +737,8 @@ public class ContactRepository
         {
             "id",
             "data_file_id",
-            "email",
+            "email_body",
+            "email_subject",
             "full_name",
             "linkedin_url",
             "created_at",
@@ -778,6 +779,23 @@ public class ContactRepository
 
     public async Task<bool> BulkUpdateFieldAsync(BulkUpdateFieldDto dto)
     {
+        if (!dto.IsCustom && string.Equals(dto.FieldName, "email", StringComparison.OrdinalIgnoreCase))
+        {
+            var ids = dto.ContactIds.Distinct().ToArray();
+            var contacts = await _context.contacts
+                .Where(contact => ids.Contains(contact.id) &&
+                    _context.data_files.Any(file => file.id == contact.DataFileId && file.client_id == dto.ClientId))
+                .ToListAsync();
+            if (contacts.Count != ids.Length) return false;
+
+            var email = string.IsNullOrWhiteSpace(dto.Value) ? null : dto.Value.Trim();
+            foreach (var contact in contacts)
+                contact.email = email;
+
+            await _context.SaveChangesAsync();
+            return true;
+        }
+
         var strategy = _context.Database.CreateExecutionStrategy();
 
         return await strategy.ExecuteAsync(async () =>

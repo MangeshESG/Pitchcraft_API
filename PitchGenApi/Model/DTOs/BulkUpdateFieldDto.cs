@@ -2,6 +2,7 @@
 {
     public class BulkUpdateFieldDto
     {
+        public int ClientId { get; set; }
         public List<int> ContactIds { get; set; }
 
         public string FieldName { get; set; }  // for normal field
