@@ -577,6 +577,18 @@
             if (string.IsNullOrWhiteSpace(request.UserInstructions))
                 throw new InvalidOperationException("Add a research question.");
 
+            var sinceDate = request.SinceDate?.Trim() ?? "";
+
+            if (sinceDate.Length > 0)
+            {
+                if (InsightsResearchService.ParseSince(sinceDate) is not { } since)
+                    throw new InvalidOperationException("Pick a valid date, month or year.");
+
+                // A day's grace, because the user's today can be ahead of UTC's.
+                if (since > DateTime.UtcNow.Date.AddDays(1))
+                    throw new InvalidOperationException("The date cannot be in the future.");
+            }
+
             if (!DataEnhancementFields.TryParseCustomKey(request.AnswerAttribute, out var fieldId))
                 throw new InvalidOperationException("Choose the custom attribute to save the answer in.");
 
@@ -637,7 +649,7 @@
                 CheckType = ValidationCheckTypes.Insights,
                 TargetFieldsJson = JsonConvert.SerializeObject(new[] { DataEnhancementFields.CustomKey(fieldId) }),
                 Instructions = request.UserInstructions.Trim(),
-                StagesJson = InsightsStages(request.UpdateExisting, request.ResearchScope),
+                StagesJson = InsightsStages(request.UpdateExisting, request.ResearchScope, sinceDate),
 
                 // The search step is a search engine, not a model, so the only
                 // model a run uses is the Qwen step that reads what it found.
@@ -683,6 +695,12 @@
         private const string InsightsPerContact = "scope:contact";
 
         /// <summary>
+        /// In an Insights job's stages_json, followed by the date the user
+        /// picked (<c>since:2026-03</c>): only use information from then on.
+        /// </summary>
+        private const string InsightsSincePrefix = "since:";
+
+        /// <summary>
         /// The only model an Insights run uses: the step that reads what the
         /// search returned and writes the answer. Kept in step with
         /// InsightsResearchService's own analysis model, and stored on the job
@@ -692,9 +710,9 @@
 
         /// <summary>
         /// The run's options as stages_json. Flags rather than a new column:
-        /// the alternative is DDL on a live table for two booleans.
+        /// the alternative is DDL on a live table for three small options.
         /// </summary>
-        private static string? InsightsStages(bool updateExisting, string? researchScope)
+        private static string? InsightsStages(bool updateExisting, string? researchScope, string sinceDate)
         {
             var stages = new List<string>();
 
@@ -703,6 +721,8 @@
             if (string.Equals(researchScope, "contact", StringComparison.OrdinalIgnoreCase))
                 stages.Add(InsightsPerContact);
 
+            if (sinceDate.Length > 0) stages.Add(InsightsSincePrefix + sinceDate);
+
             return stages.Count == 0 ? null : JsonConvert.SerializeObject(stages);
         }
 
@@ -710,18 +730,27 @@
         /// Reads one of those flags back. Tolerates the older
         /// <c>["update_existing"]</c> rows, which are the same shape.
         /// </summary>
-        private static bool HasInsightsStage(string? stagesJson, string flag)
+        private static bool HasInsightsStage(string? stagesJson, string flag) =>
+            ReadInsightsStages(stagesJson)
+                .Any(stage => string.Equals(stage, flag, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>The date the user picked for the run, or null when none was.</summary>
+        private static DateTime? InsightsSince(string? stagesJson) =>
+            InsightsResearchService.ParseSince(ReadInsightsStages(stagesJson)
+                .FirstOrDefault(stage => stage?.StartsWith(InsightsSincePrefix, StringComparison.Ordinal) == true)?
+                [InsightsSincePrefix.Length..]);
+
+        private static string[] ReadInsightsStages(string? stagesJson)
         {
-            if (string.IsNullOrWhiteSpace(stagesJson)) return false;
+            if (string.IsNullOrWhiteSpace(stagesJson)) return Array.Empty<string>();
 
             try
             {
-                return JsonConvert.DeserializeObject<string[]>(stagesJson)?
-                    .Any(stage => string.Equals(stage, flag, StringComparison.OrdinalIgnoreCase)) == true;
+                return JsonConvert.DeserializeObject<string[]>(stagesJson) ?? Array.Empty<string>();
             }
             catch (JsonException)
             {
-                return false;
+                return Array.Empty<string>();
             }
         }
 
@@ -1966,6 +1995,7 @@
 
             var updateExisting = HasInsightsStage(job.StagesJson, InsightsUpdateExisting);
             var perContact = HasInsightsStage(job.StagesJson, InsightsPerContact);
+            var since = InsightsSince(job.StagesJson);
             var itemsByContact = items.ToDictionary(item => item.ContactId);
             var batchSize = Math.Min(MaxInsightsBatchSize, await GetBatchSizeAsync(cancellationToken));
 
@@ -2006,6 +2036,7 @@
                             unit.ContactsJson,
                             unit.Subjects,
                             job.Instructions,
+                            since,
                             token);
                     }
                     catch (Exception ex) when (!token.IsCancellationRequested)

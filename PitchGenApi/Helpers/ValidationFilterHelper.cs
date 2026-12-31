@@ -71,6 +71,7 @@ namespace PitchGenApi.Helpers
                 "liveContactConfidence",
                 "emailValidityConfidence",
                 "dataEnhancementConfidence",
+                "insightsConfidence",
                 "isVerified",
                 "lastChecked"
             }.Concat(SuggestionFields.Keys),

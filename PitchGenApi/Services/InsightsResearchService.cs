@@ -38,29 +38,74 @@ namespace PitchGenApi.Services
         private const int ResultsPerSearch = 8;
 
         /// <summary>
-        /// Web searches Qwen may run per contact. A request, not a cap: the
+        /// Web searches Qwen may run per contact when the Insight prompt has no
+        /// "WEB SEARCHES PER CONTACT: n" line. A request, not a cap: the
         /// Responses API takes no limit on its web_search tool, so wording is
         /// the only control. Left alone it ran over fifty per contact, and each
         /// one adds its results to the tokens billed.
         /// </summary>
-        private const int QwenSearchesPerContact = 3;
+        private const int DefaultSearchesPerContact = 3;
+
+        /// <summary>
+        /// The limit set in the Insight prompt, so it is changed in one line in
+        /// Admin > Prompts. At least one, because the Qwen search call repeats
+        /// itself when no search was made.
+        /// </summary>
+        private static int SearchesPerContact(string prompt)
+        {
+            var line = Regex.Match(prompt, @"^[ \t]*WEB SEARCHES PER CONTACT[ \t]*[:=][ \t]*(\d{1,2})\b",
+                RegexOptions.IgnoreCase | RegexOptions.Multiline);
+
+            return line.Success
+                ? Math.Max(1, int.Parse(line.Groups[1].Value, CultureInfo.InvariantCulture))
+                : DefaultSearchesPerContact;
+        }
 
         /// <summary>
         /// Sent as the system instruction of the Qwen step. Gives the total for
         /// the batch as well as the figure per contact, since one call covers
         /// several contacts.
         /// </summary>
-        private static string VerifyInstruction(int contactCount) =>
+        private static string VerifyInstruction(int contactCount, int searchesPerContact) =>
             "The web research in the request is raw search-engine output - titles, dated "
           + "summaries and links, not another model's prose. Work from it first. "
-          + $"SEARCH LIMIT: run at most {QwenSearchesPerContact} web searches per contact. "
+          + $"SEARCH LIMIT: run at most {searchesPerContact} web search(es) per contact. "
           + $"This request has {contactCount} contact(s), so at most "
-          + $"{contactCount * QwenSearchesPerContact} searches in total. Every query counts, "
+          + $"{contactCount * searchesPerContact} search(es) in total. Every query counts, "
           + "including a repeat, a rewording or a search made to open a page. Use them only to "
           + "check the fact that matters most or to fill a gap the research leaves, and use "
           + "fewer when it already answers the question. At the limit, stop searching and "
           + "answer from what you have. Leave out anything you find to be wrong or cannot "
           + "stand up. This limit overrides any instruction in the request to search more.";
+
+        /// <summary>
+        /// The date the user picked, for the Qwen step. The search is already
+        /// filtered by it, but a page published after a date can be about
+        /// something that happened before it, and Qwen's own searches are not
+        /// filtered at all.
+        /// </summary>
+        private static string SinceInstruction(DateTime since)
+        {
+            var date = since.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+            return $" DATE LIMIT: the user wants only information from {date} onwards. Use only "
+                 + $"things that happened on or after {date}, or that are still to come. Judge this "
+                 + "by when the thing happened, not by when the page was published. Leave out "
+                 + "anything older, even if it is the latest known fact, and do not confirm an "
+                 + "existing answer that is only about earlier events. If nothing falls in this "
+                 + "period, return the field as unresolved and say so. This overrides any other "
+                 + "time period in the request.";
+        }
+
+        /// <summary>
+        /// Reads a picked date: a full date, a month or a year, the last two
+        /// meaning their first day. Null for anything else.
+        /// </summary>
+        public static DateTime? ParseSince(string? text) =>
+            DateTime.TryParseExact(text?.Trim(), new[] { "yyyy-MM-dd", "yyyy-MM", "yyyy" },
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)
+                ? date
+                : null;
 
         /// <summary>
         /// Attribute types that can hold a written answer. A number, a date or
@@ -186,11 +231,13 @@ namespace PitchGenApi.Services
         /// <c>ori_question</c> and given to the Qwen step as
         /// <c>{user_instructions}</c>.
         /// </param>
+        /// <param name="since">Only use information from this date onwards. Null for no limit.</param>
         public async Task<BatchResult> ResearchAsync(
             EnhancementField field,
             string contactsJson,
             IReadOnlyList<InsightSubject> subjects,
             string? question,
+            DateTime? since,
             CancellationToken cancellationToken)
         {
             var result = new BatchResult();
@@ -223,7 +270,7 @@ namespace PitchGenApi.Services
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                var query = BuildQuery(queryTemplate, subject, field, asked, today);
+                var query = BuildQuery(queryTemplate, subject, field, asked, today, since);
 
                 if (query.Length == 0)
                 {
@@ -304,7 +351,8 @@ namespace PitchGenApi.Services
                 () => _qwen.GenerateWebSearchAsync(new EnquiryRequest
                 {
                     Prompt = Fill(answerPrompt).Replace("{web_searched_data}", evidence, StringComparison.Ordinal),
-                    ScrappedData = VerifyInstruction(contactIds.Count),
+                    ScrappedData = VerifyInstruction(contactIds.Count, SearchesPerContact(answerPrompt))
+                        + (since is { } from ? SinceInstruction(from) : ""),
                     ModelName = AnalysisModel,
                     MaxTokens = AnalysisMaxTokens,
                     RequireJsonObject = false
@@ -353,7 +401,8 @@ namespace PitchGenApi.Services
             InsightSubject subject,
             EnhancementField field,
             string question,
-            string today)
+            string today,
+            DateTime? since = null)
         {
             var values = new (string Key, string Value)[]
             {
@@ -392,7 +441,16 @@ namespace PitchGenApi.Services
                 filled = filled.Replace(key, value, StringComparison.Ordinal);
             }
 
-            return TidyQuery(filled);
+            var query = TidyQuery(filled);
+
+            if (since is not { } from || query.Length == 0) return query;
+
+            // The picked date replaces the template's own after:, so it works
+            // whatever the template says.
+            query = Regex.Replace(query, @"(?<!\S)after:\S*", " ");
+            query = Regex.Replace(query, @"\s+", " ").Trim();
+
+            return $"{query} after:{from.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}";
         }
 
         /// <summary>

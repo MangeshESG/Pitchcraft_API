@@ -32,6 +32,13 @@ namespace PitchGenApi.Model.DTOs
         /// field of its own rather than a sentence inside the question.
         /// </summary>
         public string? ResearchScope { get; set; }
+
+        /// <summary>
+        /// Only use information from this date onwards: <c>2026</c>,
+        /// <c>2026-03</c> or <c>2026-03-12</c>. Empty leaves the period to the
+        /// prompts.
+        /// </summary>
+        public string? SinceDate { get; set; }
     }
 
     /// <summary>A started run, or no job when every contact already had an answer.</summary>
