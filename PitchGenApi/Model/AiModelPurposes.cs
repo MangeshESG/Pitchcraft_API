@@ -30,7 +30,6 @@
         public const string ContactQA = "contact_qa";
         public const string FindEmail = "find_email";
         public const string ProfileSummary = "profile_summary";
-        public const string DeepSeekSearch = "deep_seek_search";
 
         // The three AI-backed Audience Assurance checks. The keys are shared
         // with ValidationCheckTypes and PromptKeys, so picking a model here is
@@ -56,7 +55,6 @@
             ContactQA,
             FindEmail,
             ProfileSummary,
-            DeepSeekSearch,
             ContactFit,
             DataIntegrity,
             LiveContact,
@@ -98,9 +96,6 @@
                 ProfileSummary => (
                     "Profile summary (extension)",
                     "Writes the professional summary from the LinkedIn profile the browser extension captured."),
-                DeepSeekSearch => (
-                    "DeepSeek Search",
-                    "Runs the first web search of an Insights run. Qwen then checks the findings and writes the answer."),
                 ContactFit => (
                     "Target Audience Match (Audience Assurance)",
                     "Scores selected contacts against a saved targeting brief. Needs web search, so pick a model that can reach the live web."),

@@ -68,11 +68,11 @@ namespace PitchGenApi.Model
                 "Employment Match (Audience Assurance)",
                 "Checks against current public evidence whether the person is still at that company in that role. This is the most search-heavy check, so the instruction to reuse evidence across contacts at the same employer is doing real work. Keep the JSON output block intact."),
             DeepSeekSearch => (
-                "DeepSeek Search (Insights)",
-                "First step of an Insights run: searches the web for one topic using everything held on the contact. {target_fields} is the custom attribute the answer is saved into and {user_instructions} is the research question. It returns findings for the Insight prompt."),
+                "DeepSeek Search query (Insights)",
+                "Not a prompt \u2014 the search query template for the first step of an Insights run. It is sent to DeepSeek's Search API as the query, so write it as you would type it into a search box, with search operators (site:, after:, lang:, -\"phrase\") rather than instructions; the engine matches it against page text and ignores anything that reads as a request. One query is built per subject: per organisation it is filled with {company} and {domain} and the per-person placeholders are empty, per contact every placeholder is filled. The research question is sent alongside it as ori_question, so it does not need to be in the query. Anything that has to be enforced \u2014 excluding rumours, date windows beyond after:/before: \u2014 belongs in the Insight prompt, which is what reads the results."),
             Insight => (
                 "Insight (Qwen check and answer)",
-                "Second step of an Insights run: re-checks the DeepSeek findings with its own web search and writes the organised answer that is saved into the chosen custom attribute. Keep the JSON output block intact."),
+                "Second step of an Insights run, and the only one that reasons: {web_searched_data} arrives as DeepSeek search results \u2014 titles, dated summaries, links, a relevance score and a source-authority tier \u2014 which this prompt checks against its own web search before writing the answer saved into the chosen custom attribute. Every rule that has to be enforced belongs here, because the search step is an engine that cannot be instructed. Keep the JSON output block intact: the \"ID\", \"Insight confidence\", \"Insight suggestions\" (\"field\", \"suggested\", \"items\") and \"confirmed_fields\" names are what the parser reads."),
             _ => (key, "")
         };
 
@@ -113,12 +113,25 @@ namespace PitchGenApi.Model
                 "{user_instructions}",
                 "{contacts_json}"
             },
+            // A query template, filled once per subject - so the contact's own
+            // fields, not the batch's JSON. {company} and {domain} are the two
+            // that are always filled on the Organisation scope; the per-person
+            // ones are empty there, and an operator left without a value is
+            // dropped rather than searched for.
             DeepSeekSearch => new[]
             {
+                "{company}",
+                "{domain}",
+                "{website}",
+                "{name}",
+                "{title}",
+                "{location}",
+                "{linkedin}",
+                "{attribute}",
+                "{question}",
                 "{today_date}",
-                "{target_fields}",
-                "{contacts_json}",
-                "{user_instructions}"
+                "{year}",
+                "{last_year}"
             },
             Insight => new[]
             {

@@ -100,5 +100,43 @@ namespace PitchGenApi.Controllers
                 results = await InsightsResearchService.ResultsAsync(db, job, MaxResultRows, cancellationToken)
             });
         }
+
+        /// <summary>
+        /// What the run actually sent and received: the queries, the pages
+        /// that came back, and the reply written from them. Admin only, and
+        /// scoped to the caller's own client on top of that - it carries the
+        /// full text of both provider calls.
+        ///
+        /// Served from memory and never stored, so a run from before the last
+        /// restart, or one that ran on another instance, has nothing to show.
+        /// That is reported as empty rather than as an error: the run itself
+        /// was fine, it is only the detail that was not kept.
+        /// </summary>
+        [HttpGet("job/{id:int}/trace")]
+        public async Task<IActionResult> Trace(
+            int id,
+            [FromQuery] int clientId,
+            [FromServices] AppDbContext db,
+            [FromServices] InsightsTraceBuffer traces,
+            CancellationToken cancellationToken)
+        {
+            if (SignedInClientId <= 0 || SignedInClientId != clientId)
+                return Forbid();
+
+            var isAdmin = await db.ClientDetails.AsNoTracking()
+                .AnyAsync(client => client.Id == clientId && client.IsAdmin, cancellationToken);
+
+            if (!isAdmin)
+                return Forbid();
+
+            var (batches, total) = traces.Read(id, clientId);
+
+            return Ok(new
+            {
+                success = true,
+                batchCount = total,
+                batches = batches.Select(InsightsTraceReader.Read).ToList()
+            });
+        }
     }
 }

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using PitchGenApi.Database;
 using PitchGenApi.Interfaces;
@@ -11,9 +12,15 @@ namespace PitchGenApi.Services
 {
     /// <summary>
     /// The research behind an Insights run, one batch of contacts at a time.
-    /// DeepSeek searches first; Qwen then checks those findings on the web and
-    /// writes the organised answer. The job around it (batching, progress,
-    /// credits, stop) is in <see cref="ContactValidationService"/>.
+    /// DeepSeek's Search API retrieves the pages; Qwen then checks those pages
+    /// on the web and writes the organised answer. The job around it (batching,
+    /// progress, credits, stop) is in <see cref="ContactValidationService"/>.
+    ///
+    /// The first step used to be a search-capable DeepSeek model, which billed
+    /// tokens for deciding what to search for and for reading what it found.
+    /// It is now a plain search engine call per subject: the prompt behind it
+    /// is a query template, not an instruction, and the reading is left to the
+    /// Qwen step that ran anyway.
     /// </summary>
     public sealed class InsightsResearchService
     {
@@ -23,21 +30,37 @@ namespace PitchGenApi.Services
         private const int AnalysisMaxTokens = 32000;
 
         /// <summary>
-        /// What the search step answers when it found nothing at all, so the
-        /// Qwen step, which is charged per search, can be skipped. Appended in
-        /// code because the prompt itself is editable in Admin.
+        /// Results asked of each search. Ten is the API default; eight is
+        /// enough to answer a topical question and keeps the Qwen step's input
+        /// down, which is where the money now goes. The price does not depend
+        /// on it either way.
         /// </summary>
-        private const string NoFindings = "NO_FINDINGS";
+        private const int ResultsPerSearch = 8;
 
-        private const string NoFindingsRule =
-            "\n\nIf, after searching, you found nothing relevant for any of the contacts, "
-          + "reply with exactly " + NoFindings + " and nothing else. This overrides the output layout above.";
+        /// <summary>
+        /// Web searches Qwen may run per contact. A request, not a cap: the
+        /// Responses API takes no limit on its web_search tool, so wording is
+        /// the only control. Left alone it ran over fifty per contact, and each
+        /// one adds its results to the tokens billed.
+        /// </summary>
+        private const int QwenSearchesPerContact = 3;
 
-        /// <summary>Sent as the system instruction of the Qwen step.</summary>
-        private const string VerifyInstruction =
-            "The web research in the request was collected by another model. Use your own web "
-          + "search to confirm its findings and to fill gaps, and leave out anything you find "
-          + "to be wrong. This applies even if the request says you cannot search the web.";
+        /// <summary>
+        /// Sent as the system instruction of the Qwen step. Gives the total for
+        /// the batch as well as the figure per contact, since one call covers
+        /// several contacts.
+        /// </summary>
+        private static string VerifyInstruction(int contactCount) =>
+            "The web research in the request is raw search-engine output - titles, dated "
+          + "summaries and links, not another model's prose. Work from it first. "
+          + $"SEARCH LIMIT: run at most {QwenSearchesPerContact} web searches per contact. "
+          + $"This request has {contactCount} contact(s), so at most "
+          + $"{contactCount * QwenSearchesPerContact} searches in total. Every query counts, "
+          + "including a repeat, a rewording or a search made to open a page. Use them only to "
+          + "check the fact that matters most or to fill a gap the research leaves, and use "
+          + "fewer when it already answers the question. At the limit, stop searching and "
+          + "answer from what you have. Leave out anything you find to be wrong or cannot "
+          + "stand up. This limit overrides any instruction in the request to search more.";
 
         /// <summary>
         /// Attribute types that can hold a written answer. A number, a date or
@@ -50,23 +73,39 @@ namespace PitchGenApi.Services
         private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
 
         private readonly IPromptSettingsService _prompts;
-        private readonly IAiModelSettingsService _models;
-        private readonly DeepSeekPitchService _deepSeek;
+        private readonly DeepSeekSearchService _search;
         private readonly QwenPitchService _qwen;
-        private readonly IPitchService _openAi;
 
         public InsightsResearchService(
             IPromptSettingsService prompts,
-            IAiModelSettingsService models,
-            DeepSeekPitchService deepSeek,
-            QwenPitchService qwen,
-            IPitchService openAi)
+            DeepSeekSearchService search,
+            QwenPitchService qwen)
         {
             _prompts = prompts;
-            _models = models;
-            _deepSeek = deepSeek;
+            _search = search;
             _qwen = qwen;
-            _openAi = openAi;
+        }
+
+        /// <summary>
+        /// One thing to search for, and the contacts the findings belong to.
+        ///
+        /// On the "Organisation" scope a subject is a company and its
+        /// colleagues share one search; on "Contact" it is one person. That is
+        /// the whole of what the scope now does — it used to be a sentence
+        /// appended to the research question and left to the model to honour.
+        /// </summary>
+        public sealed record InsightSubject(
+            IReadOnlyList<int> ContactIds,
+            string? Company,
+            string? Website,
+            string? Name,
+            string? Title,
+            string? Location,
+            string? Linkedin)
+        {
+            /// <summary>How the subject is named in a log line or an error.</summary>
+            public string Label =>
+                Name ?? Company ?? $"contact {ContactIds.FirstOrDefault()}";
         }
 
         /// <summary>One contact's outcome. A null value means nothing reliable was found.</summary>
@@ -80,14 +119,42 @@ namespace PitchGenApi.Services
         public sealed class BatchResult
         {
             public string? Error { get; set; }
+
+            /// <summary>
+            /// Something went wrong that did not stop the batch — a search that
+            /// failed for one subject out of three. Logged, not shown: the
+            /// contacts it covers simply get the answer Qwen can manage without
+            /// those pages.
+            /// </summary>
+            public string? Warning { get; set; }
+
             public IReadOnlyDictionary<int, InsightAnswer> Answers { get; set; } =
                 new Dictionary<int, InsightAnswer>();
+
+            /// <summary>
+            /// The evidence block as the Qwen step was given it, and Qwen's
+            /// reply verbatim. Kept for the admin trace: an answer is the end
+            /// of a chain, and these are the only two links that are otherwise
+            /// thrown away. Set even on a failed batch, which is when they
+            /// matter most.
+            /// </summary>
+            public string? SearchesJson { get; set; }
+
+            public string? AnalysisText { get; set; }
 
             public int InputTokens { get; private set; }
             public int CachedTokens { get; private set; }
             public int OutputTokens { get; private set; }
             public int WebSearchCalls { get; private set; }
             public decimal Cost { get; private set; }
+
+            /// <summary>
+            /// Searches DeepSeek will invoice: HTTP 200 with at least one
+            /// result. A search that found nothing, failed or timed out is
+            /// counted in <see cref="WebSearchCalls"/> but not here, because it
+            /// is not billed.
+            /// </summary>
+            public int BillableSearches { get; private set; }
 
             internal void Add(PitchResult call)
             {
@@ -97,81 +164,138 @@ namespace PitchGenApi.Services
                 WebSearchCalls += call.WebSearchCalls;
                 Cost += call.CurrentCost;
             }
+
+            internal void AddSearch(DeepSeekSearchService.SearchOutcome search)
+            {
+                WebSearchCalls++;
+
+                if (!search.Billable) return;
+
+                BillableSearches++;
+                Cost += search.Cost;
+            }
         }
 
         /// <summary>
-        /// Researches one batch. Each of the two steps is retried once, on its
-        /// own, so a bad Qwen reply does not pay for the search again.
+        /// Researches one batch: a DeepSeek search per subject, then one Qwen
+        /// call that checks what came back and writes the answers.
         /// </summary>
+        /// <param name="question">
+        /// The research question as the user typed or picked it in the panel,
+        /// with nothing appended. It is sent as the search API's
+        /// <c>ori_question</c> and given to the Qwen step as
+        /// <c>{user_instructions}</c>.
+        /// </param>
         public async Task<BatchResult> ResearchAsync(
             EnhancementField field,
             string contactsJson,
-            IReadOnlySet<int> contactIds,
-            string? instructions,
+            IReadOnlyList<InsightSubject> subjects,
+            string? question,
             CancellationToken cancellationToken)
         {
             var result = new BatchResult();
+            var contactIds = subjects.SelectMany(subject => subject.ContactIds).ToHashSet();
 
             var targetFields = JsonSerializer.Serialize(new[] { field }, WebJson);
-            var searchModel = await _models.GetModelAsync(AiModelPurposes.DeepSeekSearch);
+            var today = DateTime.UtcNow.ToString("yyyy-MM-dd");
+            var asked = question?.Trim() ?? "";
 
             string Fill(string template) => template
-                .Replace("{today_date}", DateTime.UtcNow.ToString("yyyy-MM-dd"), StringComparison.Ordinal)
+                .Replace("{today_date}", today, StringComparison.Ordinal)
                 .Replace("{target_fields}", targetFields, StringComparison.Ordinal)
-                .Replace("{user_instructions}", instructions?.Trim() ?? "None", StringComparison.Ordinal)
+                .Replace("{user_instructions}", asked.Length > 0 ? asked : "None", StringComparison.Ordinal)
                 .Replace("{contacts_json}", contactsJson, StringComparison.Ordinal);
 
-            var searchPrompt = await _prompts.GetPromptAsync(PromptKeys.DeepSeekSearch);
+            var queryTemplate = await _prompts.GetPromptAsync(PromptKeys.DeepSeekSearch);
             var answerPrompt = await _prompts.GetPromptAsync(PromptKeys.Insight);
 
-            if (string.IsNullOrWhiteSpace(searchPrompt) || string.IsNullOrWhiteSpace(answerPrompt))
+            if (string.IsNullOrWhiteSpace(queryTemplate) || string.IsNullOrWhiteSpace(answerPrompt))
             {
                 result.Error = "Save the Insights prompts in Admin > Prompts first.";
                 return result;
             }
 
-            var search = await CallAsync(
-                result,
-                () =>
-                {
-                    var request = new EnquiryRequest
-                    {
-                        Prompt = Fill(searchPrompt) + NoFindingsRule,
-                        ScrappedData = "",
-                        ModelName = searchModel,
-                        RequireJsonObject = false
-                    };
+            var searched = new List<object>();
+            var failures = new List<string>();
+            var anyHits = false;
 
-                    // clientId 0 throughout: the job has reserved its credits.
-                    return searchModel.StartsWith("deepseek-", StringComparison.OrdinalIgnoreCase)
-                        ? _deepSeek.GenerateWebSearchAsync(request, 0)
-                        : searchModel.StartsWith("qwen", StringComparison.OrdinalIgnoreCase)
-                            ? _qwen.GenerateWebSearchAsync(request, 0)
-                            : _openAi.GenerateWebSearchAsync(request, 0);
-                },
-                call => call.WebSearchCalls > 0
-                    ? null
-                    : "The search model did not search the web. Check the DeepSeek Search prompt and model settings.",
-                cancellationToken);
-
-            if (search is null)
-                return result;
-
-            var findings = (search.Content ?? "").Trim();
-
-            if (findings.Trim('.', '*', '`', '"').Equals(NoFindings, StringComparison.OrdinalIgnoreCase))
+            foreach (var subject in subjects)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var query = BuildQuery(queryTemplate, subject, field, asked, today);
+
+                if (query.Length == 0)
+                {
+                    // Every placeholder the template used was empty for this
+                    // subject - a contact with no company and no name. Nothing
+                    // to search for, and a bare topic query would return the
+                    // same generic pages for everyone.
+                    failures.Add($"{subject.Label}: there is too little on the record to build a search query.");
+                    continue;
+                }
+
+                var search = await _search.SearchAsync(query, asked, ResultsPerSearch, cancellationToken);
+                result.AddSearch(search);
+
+                if (!search.IsSuccess)
+                {
+                    failures.Add($"{subject.Label}: {search.Error}");
+                    continue;
+                }
+
+                if (search.Hits.Count > 0) anyHits = true;
+
+                // A search that found nothing is still reported, with an empty
+                // results array. Leaving it out would make its contacts
+                // indistinguishable from the ones whose search never ran, and
+                // those two need different answers: one was looked for and is
+                // not there, the other was never looked for.
+                searched.Add(new
+                {
+                    contactIds = subject.ContactIds,
+                    subject = subject.Label,
+                    company = subject.Company,
+                    query,
+                    results = search.Hits
+                });
+            }
+
+            // Nothing to hand on, and the reason matters: a failed search is the
+            // batch's error, so its contacts are retried and their credits come
+            // back, while an honest empty result is an answer.
+            //
+            // Keyed on hits rather than on blocks, so a batch whose searches all
+            // came back empty is answered here for nothing instead of paying the
+            // Qwen step to read a page of empty arrays and reach the same place.
+            if (!anyHits)
+            {
+                if (failures.Count > 0)
+                {
+                    result.Error = Join(failures);
+                    return result;
+                }
+
                 result.Answers = contactIds.ToDictionary(id => id, _ => new InsightAnswer(
                     0, "Nothing was found on the web for this question.", null, "{}"));
                 return result;
             }
 
+            if (failures.Count > 0)
+                result.Warning = Join(failures);
+
             var evidence = JsonSerializer.Serialize(new
             {
-                model = searchModel,
-                content = findings,
-                searchEvidence = search.SearchEvidence
-            });
+                source = "deepseek-search-api",
+                retrieved_at = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+                question = asked,
+                note = "Search engine results. rerank_score is relevance 0-3 (1.5+ is strong), "
+                     + "authority is the source tier 0-4 (-1 unknown, 3+ authoritative), and date "
+                     + "is the page's publication time or null when the site did not state one.",
+                searches = searched
+            }, WebJson);
+
+            result.SearchesJson = evidence;
 
             var answers = new Dictionary<int, InsightAnswer>();
 
@@ -180,13 +304,17 @@ namespace PitchGenApi.Services
                 () => _qwen.GenerateWebSearchAsync(new EnquiryRequest
                 {
                     Prompt = Fill(answerPrompt).Replace("{web_searched_data}", evidence, StringComparison.Ordinal),
-                    ScrappedData = VerifyInstruction,
+                    ScrappedData = VerifyInstruction(contactIds.Count),
                     ModelName = AnalysisModel,
                     MaxTokens = AnalysisMaxTokens,
                     RequireJsonObject = false
                 }, 0),
                 call =>
                 {
+                    // Kept before it is parsed, and kept whatever it says: the
+                    // reply that cannot be read is the one worth reading.
+                    result.AnalysisText = call.Content;
+
                     answers = ReadAnswers(call.Content, field, contactIds);
                     return answers.Count > 0 ? null : "The AI returned a result that could not be read.";
                 },
@@ -194,6 +322,130 @@ namespace PitchGenApi.Services
 
             result.Answers = answers;
             return result;
+        }
+
+        /// <summary>
+        /// One line out of a batch's worth of subject failures. Capped because
+        /// this ends up on every failed contact's row: ten subjects reporting
+        /// the same 300-character provider error would store three thousand
+        /// characters per contact to say one thing.
+        /// </summary>
+        private static string Join(IReadOnlyList<string> failures)
+        {
+            var text = string.Join(" | ", failures.Take(3));
+
+            if (failures.Count > 3)
+                text += $" (and {failures.Count - 3} more)";
+
+            return text.Length <= 600 ? text : text[..600] + "...";
+        }
+
+        /// <summary>
+        /// Fills the query template for one subject.
+        ///
+        /// The template is editable in Admin > Prompts, and it is a search box,
+        /// not an instruction: the engine matches it against page text and
+        /// honours its operators (site:, lang:, after:, -"phrase"). Everything
+        /// that must actually be enforced belongs in the Qwen step instead.
+        /// </summary>
+        public static string BuildQuery(
+            string template,
+            InsightSubject subject,
+            EnhancementField field,
+            string question,
+            string today)
+        {
+            var values = new (string Key, string Value)[]
+            {
+                ("{company}", subject.Company ?? ""),
+                ("{domain}", DomainOf(subject.Website)),
+                ("{website}", subject.Website ?? ""),
+                ("{name}", subject.Name ?? ""),
+                ("{title}", subject.Title ?? ""),
+                ("{location}", subject.Location ?? ""),
+                ("{linkedin}", subject.Linkedin ?? ""),
+                ("{attribute}", field.Label ?? ""),
+                ("{question}", question),
+                ("{today_date}", today),
+
+                // A rolling window for after:, so a template written once does
+                // not quietly narrow to nothing as the years pass. after:
+                // {last_year} is between twelve and twenty-four months
+                // depending on when in the year the run happens, which is the
+                // closest a year-granular operator gets to "recently".
+                ("{year}", today[..4]),
+                ("{last_year}", (int.Parse(today[..4], CultureInfo.InvariantCulture) - 1)
+                    .ToString(CultureInfo.InvariantCulture))
+            };
+
+            var filled = template;
+
+            foreach (var (key, value) in values)
+            {
+                // An empty placeholder takes its own quotes with it, here
+                // rather than by sweeping the finished query for empty pairs:
+                // a template with two quoted phrases side by side ends in
+                // `" "`, and a regex cannot tell that from `""`.
+                if (value.Length == 0)
+                    filled = filled.Replace("\"" + key + "\"", "", StringComparison.Ordinal);
+
+                filled = filled.Replace(key, value, StringComparison.Ordinal);
+            }
+
+            return TidyQuery(filled);
+        }
+
+        /// <summary>
+        /// What a template leaves behind when a placeholder was empty for this
+        /// subject: a bare <c>site:</c> with nothing after it, and runs of
+        /// spaces where the value should have been.
+        ///
+        /// Worth doing rather than leaving to the engine. A dangling
+        /// <c>site:</c> is matched as an ordinary search term, so the results
+        /// come back about the word "site" — a silent wrong answer, which is
+        /// worse here than an error.
+        /// </summary>
+        private static string TidyQuery(string query)
+        {
+            // An operator with no value, including the negated forms.
+            query = Regex.Replace(query, @"-?\b(?:site|lang|after|before):(?=\s|$)", " ");
+
+            query = Regex.Replace(query, @"\s+", " ").Trim();
+
+            // Is there anything to search for, once the filters are set aside?
+            // A template built around {company} leaves nothing but
+            // "after:2026-12-30" for a contact with no company — which is a
+            // valid query for every page published since that date, so the API
+            // answers it, bills it, and hands back pages about nothing.
+            var terms = Regex.Replace(query, @"-?\b(?:site|lang|after|before):\S*", " ");
+
+            return Regex.IsMatch(terms, @"[\p{L}\p{N}]") ? query : "";
+        }
+
+        /// <summary>
+        /// The bare host of a website, for <c>site:</c>. Returns an empty
+        /// string for anything that is not a usable host, so the operator is
+        /// then dropped by <see cref="TidyQuery"/> rather than being sent as a
+        /// search term.
+        /// </summary>
+        private static string DomainOf(string? website)
+        {
+            var value = (website ?? "").Trim();
+            if (value.Length == 0) return "";
+
+            if (!value.Contains("://", StringComparison.Ordinal))
+                value = "https://" + value;
+
+            if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)) return "";
+
+            var host = uri.Host;
+
+            if (host.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+                host = host[4..];
+
+            // A host with no dot is a hostname on someone's network, not a site
+            // the public web can be filtered by.
+            return host.Contains('.', StringComparison.Ordinal) ? host : "";
         }
 
         /// <summary>

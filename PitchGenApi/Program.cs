@@ -319,6 +319,11 @@ builder.Services.AddHttpClient<IContactValidationService, ContactValidationServi
 // be empty for every request but the one that started the run.
 builder.Services.AddSingleton<ValidationRunRegistry>();
 
+// The last few Insights batches' queries, results and replies, for the admin
+// detail view. A singleton because it is this process's own memory of what
+// just happened, and nothing is written to the database.
+builder.Services.AddSingleton<InsightsTraceBuffer>();
+
 // One batch of an Insights run; each batch resolves its own.
 builder.Services.AddScoped<InsightsResearchService>();
 
@@ -331,6 +336,16 @@ builder.Services.Configure<DeepSeekSettings>(
 // not be established". Pinned the way CampaignPromptService and ZohoService
 // already are.
 builder.Services.AddHttpClient<DeepSeekPitchService>()
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+    {
+        SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+    });
+
+// DeepSeek's Search API, which Insights uses in place of a search-capable
+// model. Same host and the same TLS pin as above; a client of its own because
+// it has nothing else in common with the model calls - no model, no tokens,
+// and a minute's timeout rather than three.
+builder.Services.AddHttpClient<DeepSeekSearchService>()
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
     {
         SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13

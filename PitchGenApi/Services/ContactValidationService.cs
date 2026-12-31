@@ -146,6 +146,12 @@
         private readonly HttpClient _httpClient;
         private readonly IConfiguration _configuration;
         private readonly ValidationRunRegistry _runRegistry;
+
+        /// <summary>
+        /// This process's memory of what recent Insights batches searched
+        /// for and were told. Nothing is written to the database.
+        /// </summary>
+        private readonly InsightsTraceBuffer _traces;
         private readonly ILogger<ContactValidationService> _logger;
         private readonly SupplierApiKeyService _supplierKeys;
 
@@ -160,6 +166,7 @@
             IConfiguration configuration,
             SupplierApiKeyService supplierKeys,
             ValidationRunRegistry runRegistry,
+            InsightsTraceBuffer traces,
             ILogger<ContactValidationService> logger)
         {
             _context = context;
@@ -171,6 +178,7 @@
             _httpClient = httpClient;
             _configuration = configuration;
             _runRegistry = runRegistry;
+            _traces = traces;
             _logger = logger;
             _supplierKeys = supplierKeys;
         }
@@ -622,7 +630,6 @@
                     "and the balance will not cover it.");
 
             var now = DateTime.UtcNow;
-            var modelName = await _aiModelSettings.GetModelAsync(AiModelPurposes.DeepSeekSearch);
 
             var job = new ContactValidationJob
             {
@@ -630,9 +637,12 @@
                 CheckType = ValidationCheckTypes.Insights,
                 TargetFieldsJson = JsonConvert.SerializeObject(new[] { DataEnhancementFields.CustomKey(fieldId) }),
                 Instructions = request.UserInstructions.Trim(),
-                StagesJson = request.UpdateExisting ? InsightsUpdateExisting : null,
-                ModelName = modelName,
-                Provider = ProviderFor(ValidationCheckTypes.Insights, modelName),
+                StagesJson = InsightsStages(request.UpdateExisting, request.ResearchScope),
+
+                // The search step is a search engine, not a model, so the only
+                // model a run uses is the Qwen step that reads what it found.
+                ModelName = InsightsAnalysisModel,
+                Provider = "qwen",
                 Status = ValidationJobStatuses.Running,
                 StartedAt = now,
                 HeartbeatAt = now,
@@ -663,7 +673,57 @@
         /// In an Insights job's stages_json: replace answers that already
         /// exist. That column is otherwise only read for email runs.
         /// </summary>
-        private const string InsightsUpdateExisting = "[\"update_existing\"]";
+        private const string InsightsUpdateExisting = "update_existing";
+
+        /// <summary>
+        /// In an Insights job's stages_json: research each contact separately
+        /// rather than once per organisation. Absent means per organisation,
+        /// which is the panel's default and the cheaper of the two.
+        /// </summary>
+        private const string InsightsPerContact = "scope:contact";
+
+        /// <summary>
+        /// The only model an Insights run uses: the step that reads what the
+        /// search returned and writes the answer. Kept in step with
+        /// InsightsResearchService's own analysis model, and stored on the job
+        /// so the run log says what wrote the answers.
+        /// </summary>
+        private const string InsightsAnalysisModel = "qwen3.8-flash";
+
+        /// <summary>
+        /// The run's options as stages_json. Flags rather than a new column:
+        /// the alternative is DDL on a live table for two booleans.
+        /// </summary>
+        private static string? InsightsStages(bool updateExisting, string? researchScope)
+        {
+            var stages = new List<string>();
+
+            if (updateExisting) stages.Add(InsightsUpdateExisting);
+
+            if (string.Equals(researchScope, "contact", StringComparison.OrdinalIgnoreCase))
+                stages.Add(InsightsPerContact);
+
+            return stages.Count == 0 ? null : JsonConvert.SerializeObject(stages);
+        }
+
+        /// <summary>
+        /// Reads one of those flags back. Tolerates the older
+        /// <c>["update_existing"]</c> rows, which are the same shape.
+        /// </summary>
+        private static bool HasInsightsStage(string? stagesJson, string flag)
+        {
+            if (string.IsNullOrWhiteSpace(stagesJson)) return false;
+
+            try
+            {
+                return JsonConvert.DeserializeObject<string[]>(stagesJson)?
+                    .Any(stage => string.Equals(stage, flag, StringComparison.OrdinalIgnoreCase)) == true;
+            }
+            catch (JsonException)
+            {
+                return false;
+            }
+        }
 
         /// <summary>
         /// Most contacts in one Insights batch, whatever the configured batch
@@ -1904,7 +1964,8 @@
                 return;
             }
 
-            var updateExisting = job.StagesJson == InsightsUpdateExisting;
+            var updateExisting = HasInsightsStage(job.StagesJson, InsightsUpdateExisting);
+            var perContact = HasInsightsStage(job.StagesJson, InsightsPerContact);
             var itemsByContact = items.ToDictionary(item => item.ContactId);
             var batchSize = Math.Min(MaxInsightsBatchSize, await GetBatchSizeAsync(cancellationToken));
 
@@ -1918,8 +1979,14 @@
                 .Chunk(batchSize)
                 .Select(batch => (
                     Batch: batch,
-                    ContactsJson: BuildInsightsContactsJson(batch, context, answerKey)))
+                    ContactsJson: BuildInsightsContactsJson(batch, context, answerKey),
+                    Subjects: BuildInsightSubjects(batch, perContact)))
                 .ToList();
+
+            // Numbers the trace rows. Only ever touched from the results
+            // handler, which RunBatchesAsync runs one at a time, so it does
+            // not need to be interlocked.
+            var traceIndex = 0;
 
             await RunBatchesAsync(
                 job,
@@ -1937,7 +2004,7 @@
                         result = await research.ResearchAsync(
                             answerField,
                             unit.ContactsJson,
-                            unit.Batch.Select(contact => contact.id).ToHashSet(),
+                            unit.Subjects,
                             job.Instructions,
                             token);
                     }
@@ -1961,12 +2028,40 @@
                     job.WebSearchCalls += result.WebSearchCalls;
                     job.CalculatedCost += result.Cost;
 
+                    // What this batch searched for and what came back, before
+                    // anything is decided about it. Written for a failed batch
+                    // too, since that is the one somebody will come looking
+                    // for.
+                    _traces.Add(job.Id, job.ClientId, new InsightsTraceBuffer.Batch
+                    {
+                        BatchIndex = ++traceIndex,
+                        CreatedAt = DateTime.UtcNow,
+                        ContactIds = batch.Select(c => c.id).ToList(),
+                        SearchesJson = result.SearchesJson,
+                        AnalysisText = result.AnalysisText,
+
+                        // Null on a batch that went well, which is most of
+                        // them, and Truncate does not take a null.
+                        Error = (result.Error ?? result.Warning) is { } note
+                            ? Truncate(note, 1000)
+                            : null
+                    });
+
                     if (result.Error != null)
                     {
                         _logger.LogWarning("Insights job {JobId}: a batch of {Count} contact(s) failed ({Reason}).",
                             job.Id, batch.Length, Truncate(result.Error, 300));
                         MarkBatchFailed(batch, itemsByContact, result.Error);
                         return;
+                    }
+
+                    // One subject's search failed while others worked. The batch
+                    // goes on with less evidence than it should have, so the
+                    // reason belongs in the log even though nothing failed.
+                    if (result.Warning != null)
+                    {
+                        _logger.LogWarning("Insights job {JobId}: a search did not run ({Reason}).",
+                            job.Id, Truncate(result.Warning, 300));
                     }
 
                     foreach (var contact in batch)
@@ -1985,6 +2080,62 @@
                 },
                 cancellationToken);
         }
+
+        /// <summary>
+        /// What this batch will actually search for.
+        ///
+        /// Per organisation (the default) the batch is grouped by company, so
+        /// ten colleagues cost one search between them rather than ten. Per
+        /// contact, each person is searched for by name. Contacts with no
+        /// company fall back to being their own subject either way — grouping
+        /// them all under "no company" would search for one of them and hand
+        /// the findings to strangers.
+        /// </summary>
+        private static List<InsightsResearchService.InsightSubject> BuildInsightSubjects(
+            IReadOnlyList<Contact> batch, bool perContact)
+        {
+            static InsightsResearchService.InsightSubject ForContact(Contact c) =>
+                new(
+                    ContactIds: new[] { c.id },
+                    Company: Clean(c.company_name),
+                    Website: Clean(c.website),
+                    Name: Clean(c.full_name) ?? Clean($"{c.first_name} {c.last_name}"),
+                    Title: Clean(c.job_title),
+                    Location: Clean(c.country_or_address),
+                    Linkedin: Clean(c.linkedin_url));
+
+            if (perContact)
+                return batch.Select(ForContact).ToList();
+
+            var subjects = new List<InsightsResearchService.InsightSubject>();
+
+            foreach (var group in batch
+                .Where(c => Clean(c.company_name) is not null)
+                .GroupBy(c => Clean(c.company_name)!, StringComparer.OrdinalIgnoreCase))
+            {
+                // The website comes from whichever colleague has one: it is the
+                // company's, so any of them will do, and site: is worth having.
+                var withSite = group.FirstOrDefault(c => Clean(c.website) is not null);
+
+                subjects.Add(new InsightsResearchService.InsightSubject(
+                    ContactIds: group.Select(c => c.id).ToList(),
+                    Company: group.Key,
+                    Website: withSite is null ? null : Clean(withSite.website),
+                    Name: null,
+                    Title: null,
+                    Location: Clean(group.FirstOrDefault(c => Clean(c.country_or_address) is not null)?.country_or_address),
+                    Linkedin: null));
+            }
+
+            subjects.AddRange(batch
+                .Where(c => Clean(c.company_name) is null)
+                .Select(ForContact));
+
+            return subjects;
+        }
+
+        private static string? Clean(string? value) =>
+            string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
         /// <summary>
         /// The contacts as an Insights run sees them: who each one is, what the
@@ -2753,7 +2904,18 @@
             return sb.ToString().Trim();
         }
 
-        private static string Truncate(string value, int max) =>
+        /// <summary>
+        /// Shortens a string for a log line or an error column.
+        ///
+        /// Takes a null and returns an empty string rather than throwing.
+        /// Almost every caller is logging why something else went wrong, and a
+        /// helper that throws there replaces a diagnosable failure with a
+        /// NullReferenceException inside the diagnosis — which is how a run
+        /// ends up failing with no trace of the thing it was reporting. A
+        /// caller that needs null to stay null still has to say so.
+        /// </summary>
+        private static string Truncate(string? value, int max) =>
+            value is null ? "" :
             value.Length <= max ? value : value[..max] + "…";
 
         // -----------------------------------------------------------------
